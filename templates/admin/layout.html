@@ -9,8 +9,8 @@
 <meta name="theme-color" content="#fbf9f5" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#141311" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/assets/style.css?v=408">
-<link rel="stylesheet" href="/assets/admin.css?v=415">
+<link rel="stylesheet" href="/assets/style.css?v=409">
+<link rel="stylesheet" href="/assets/admin.css?v=416">
 <script src="/assets/theme.js"></script>
 </head>
 <body class="admin-body" data-lang="{{ lang }}">
@@ -21,7 +21,10 @@
   </a>
   <nav class="admin-nav" aria-label="{{ t('admin.nav_label') }}">
     <a href="/admin"{% if active == "dashboard" %} class="is-active" aria-current="page"{% endif %}>{{ t('admin.nav.dashboard') }}</a>
+    <a href="/admin/stats"{% if active == "stats" %} class="is-active" aria-current="page"{% endif %}>{{ t('admin.nav.stats') }}</a>
     <a href="/admin/posts"{% if active == "posts" %} class="is-active" aria-current="page"{% endif %}>{{ t('admin.nav.posts') }}</a>
+    <a href="/admin/comments"{% if active == "comments" %} class="is-active" aria-current="page"{% endif %}>{{ t('admin.nav.comments') }}</a>
+    <a href="/admin/links"{% if active == "links" %} class="is-active" aria-current="page"{% endif %}>{{ t('admin.nav.links') }}</a>
     <a href="/admin/import"{% if active == "import" %} class="is-active" aria-current="page"{% endif %}>{{ t('admin.nav.import') }}</a>
     <a href="/admin/media"{% if active == "media" %} class="is-active" aria-current="page"{% endif %}>{{ t('admin.nav.media') }}</a>
     <a href="/admin/backup"{% if active == "backup" %} class="is-active" aria-current="page"{% endif %}>{{ t('admin.nav.backup') }}</a>
@@ -56,7 +59,7 @@
     {% block content %}{% endblock %}
   </div>
 </div>
-<script src="/assets/admin.js?v=415" defer></script>
+<script src="/assets/admin.js?v=416" defer></script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

@@ -51,6 +51,8 @@
       <label class="check-row"><input type="checkbox" name="sitemap_enabled" value="1"{% if site.sitemap_enabled %} checked{% endif %}> {{ t('admin.field.sitemap_enabled') }}</label>
       <label class="check-row"><input type="checkbox" name="sitemap_include_posts" value="1"{% if site.sitemap_include_posts %} checked{% endif %}> {{ t('admin.field.sitemap_include_posts') }}</label>
       <label class="check-row"><input type="checkbox" name="sitemap_lastmod" value="1"{% if site.sitemap_lastmod %} checked{% endif %}> {{ t('admin.field.sitemap_lastmod') }}</label>
+      <label class="check-row"><input type="checkbox" name="comments_enabled" value="1"{% if site.comments_enabled %} checked{% endif %}> {{ t('admin.field.comments_enabled') }}</label>
+      <label class="check-row"><input type="checkbox" name="comments_moderation" value="1"{% if site.comments_moderation %} checked{% endif %}> {{ t('admin.field.comments_moderation') }}</label>
 
       <label class="field">
         <span>{{ t('admin.field.language') }}</span>

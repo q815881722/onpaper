@@ -51,7 +51,15 @@ def main() -> int:
     count = 0
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         zf.writestr("VERSION", version + "\n")
-        zf.write(binary, entry)
+        # ZIP 条目不保留 Unix 权限位：zf.write 落进去默认是 0666。
+        # 服务端 fs::write 落盘后也是 0644，rename 覆盖正在运行的二进制时
+        # systemd 会报 203/EXEC 直接挂站。这里显式给二进制加 0755。
+        info = zipfile.ZipInfo(entry)
+        info.external_attr = (0o100755 << 16) | 0o777
+        info.compress_type = zipfile.ZIP_DEFLATED
+        with binary.open("rb") as src, zf.open(info, "w") as dst:
+            import shutil
+            shutil.copyfileobj(src, dst)
         count += 2
         for folder in ("templates", "assets"):
             for path in sorted((ROOT / folder).rglob("*")):

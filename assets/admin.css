@@ -1930,3 +1930,145 @@ select {
   font-size: 0.74rem;
   line-height: 1.6;
 }
+
+/* ---------------- 评论审核 ---------------- */
+.panel-note {
+  margin: 0 0 18px;
+  color: var(--ink-3, #8a857d);
+  font-size: 0.82rem;
+  line-height: 1.7;
+}
+
+.comment-admin-form {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.comment-admin-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.comment-admin-item {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line, #e6e2db);
+}
+
+.comment-select {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.comment-meta {
+  color: var(--ink-3, #8a857d);
+  font-size: 0.76rem;
+}
+
+.comment-body {
+  margin: 8px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.86rem;
+  line-height: 1.7;
+}
+
+.comment-site {
+  display: inline-block;
+  margin-top: 6px;
+  font-size: 0.76rem;
+  color: var(--accent, #5b7c6b);
+}
+
+.comment-admin-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* ---------------- 统计页柱状图 ---------------- */
+.view-trend {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  height: 180px;
+  padding-top: 12px;
+}
+
+.view-bar-wrap {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 4px;
+}
+
+.view-bar {
+  width: 100%;
+  max-width: 22px;
+  min-height: 2px;
+  border-radius: 3px 3px 0 0;
+  background: var(--accent, #5b7c6b);
+  opacity: 0.8;
+}
+
+.view-bar-label {
+  font-size: 0.6rem;
+  color: var(--ink-3, #8a857d);
+  white-space: nowrap;
+  writing-mode: vertical-rl;
+}
+
+/* ---------------- 友链管理表格 ---------------- */
+.table-wrap {
+  overflow-x: auto;
+}
+
+.admin-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+}
+
+.admin-table th,
+.admin-table td {
+  padding: 9px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--line, #e6e2db);
+}
+
+.admin-table th {
+  color: var(--ink-3, #8a857d);
+  font-weight: 600;
+}
+
+.table-url {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-3, #8a857d);
+}
+
+.inline-form {
+  display: inline;
+}
+
+.link-btn.danger {
+  color: #c0392b;
+}
+
+.badge-ok {
+  color: var(--accent, #5b7c6b);
+  font-weight: 700;
+}

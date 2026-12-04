@@ -73,4 +73,40 @@
   </nav>
   {% endif %}
 </article>
+
+{% if site.comments_enabled %}
+<section class="comments" id="comments"
+  data-post-id="{{ post.id }}"
+  data-title="{{ t('comments.title') }}"
+  data-empty="{{ t('comments.empty') }}"
+  data-name="{{ t('comments.name') }}"
+  data-website="{{ t('comments.website') }}"
+  data-content="{{ t('comments.content') }}"
+  data-submit="{{ t('comments.submit') }}"
+  data-pending="{{ t('comments.pending') }}"
+  data-success="{{ t('comments.success') }}"
+  data-error="{{ t('comments.error') }}"
+  data-rate="{{ t('comments.rate') }}"
+  data-required="{{ t('comments.required') }}"
+  data-hint="{{ t('comments.hint') }}"
+  data-hp="{{ t('comments.hp') }}"
+  aria-label="{{ t('comments.title') }}">
+  <h2 class="comments-title">{{ t('comments.title') }}</h2>
+  <div class="comments-list" id="comments-list" aria-live="polite"></div>
+  <form class="comment-form" id="comment-form" novalidate>
+    <input type="hidden" name="post_id" value="{{ post.id }}">
+    <p class="comment-hp"><label>{{ t('comments.hp') }}<input type="text" name="contact" tabindex="-1" autocomplete="off"></label></p>
+    <div class="comment-row">
+      <label>{{ t('comments.name') }}<input type="text" name="author" maxlength="32" required autocomplete="name"></label>
+      <label>{{ t('comments.website') }}<input type="url" name="website" maxlength="200" placeholder="https://"></label>
+    </div>
+    <label class="comment-content-label">{{ t('comments.content') }}<textarea name="content" rows="4" maxlength="2000" required></textarea></label>
+    <div class="comment-actions">
+      <span class="comment-hint">{{ t('comments.hint') }}</span>
+      <button type="submit">{{ t('comments.submit') }}</button>
+    </div>
+    <p class="comment-message" id="comment-message" role="status" hidden></p>
+  </form>
+</section>
+{% endif %}
 {% endblock %}

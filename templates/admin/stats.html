@@ -1,0 +1,42 @@
+{% extends "admin/layout.html" %}
+
+{% block title %}{{ t('admin.stats.title') }}{% endblock %}
+{% block heading %}{{ t('admin.stats.title') }}{% endblock %}
+
+{% block content %}
+<div class="stat-grid">
+  <div class="stat-card"><span class="stat-label">{{ t('admin.stats.total') }}</span><strong class="stat-value">{{ total_30d }}</strong></div>
+  <div class="stat-card"><span class="stat-label">{{ t('admin.comments.pending') }}</span><strong class="stat-value">{{ pending_comments }}</strong></div>
+</div>
+
+<div class="panel-grid">
+  <section class="panel panel-full">
+    <h2 class="panel-title">{{ t('admin.stats.trend') }}</h2>
+    {% if bars %}
+    <div class="view-trend">
+      {% for bar in bars %}
+      <div class="view-bar-wrap" title="{{ bar.day }}: {{ bar.views }}">
+        <div class="view-bar" data-h="{{ bar.height_pct }}"></div>
+        <span class="view-bar-label">{{ bar.day[5:] }}</span>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="mini-empty">{{ t('admin.stats.none') }}</p>
+    {% endif %}
+  </section>
+
+  <section class="panel panel-full">
+    <h2 class="panel-title">{{ t('admin.stats.top') }}</h2>
+    <ul class="mini-list">
+      {% for item in top %}
+      <li>
+        <a href="/post/{{ item.slug }}" target="_blank" rel="noopener">{{ item.title }}</a>
+        <span class="mini-meta">{{ item.count }}{{ t('admin.views_unit') }}</span>
+      </li>
+      {% endfor %}
+      {% if not top %}<li class="mini-empty">{{ t('admin.stats.none') }}</li>{% endif %}
+    </ul>
+  </section>
+</div>
+{% endblock %}

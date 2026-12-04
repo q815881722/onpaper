@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+
+{% block title %}{{ t('links.title') }} · {{ site.title }}{% endblock %}
+{% block description %}{{ t('links.desc') }}{% endblock %}
+
+{% block content %}
+<section class="shell page-head">
+  <h1 class="page-title">{{ t('links.title') }}</h1>
+  <p class="page-desc">{{ t('links.desc') }}</p>
+</section>
+
+<section class="shell">
+  {% if links %}
+  <ul class="link-grid">
+    {% for link in links %}
+    <li class="link-card">
+      <a class="link-card-main" href="{{ link.url }}" target="_blank" rel="noopener noreferrer nofollow">
+        {% if link.logo %}<img class="link-logo" src="{{ link.logo }}" alt="" width="40" height="40" loading="lazy" referrerpolicy="no-referrer">{% endif %}
+        <span class="link-name">{{ link.name }}</span>
+      </a>
+      {% if link.description %}<p class="link-desc">{{ link.description }}</p>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty-state">{{ t('links.empty') }}</p>
+  {% endif %}
+</section>
+{% endblock %}

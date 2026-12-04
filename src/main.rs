@@ -1,6 +1,8 @@
 mod admin;
+mod api;
 mod archive;
 mod backup;
+mod comments;
 mod guard;
 mod i18n;
 mod i18n_extra;
@@ -457,6 +459,12 @@ async fn run() -> anyhow::Result<()> {
     // 后台默认只允许 8MB 表单；上传与导入各自放宽，避免一个全局 600MB 的口子
     let protected = Router::new()
         .route("/admin", get(admin::dashboard))
+        .route("/admin/comments", get(admin::comments_page))
+        .route("/admin/comments/moderate", post(admin::comments_moderate))
+        .route("/admin/links", get(admin::links_page))
+        .route("/admin/links/save", post(admin::links_save))
+        .route("/admin/links/delete", post(admin::links_delete))
+        .route("/admin/stats", get(admin::stats_page))
         .route("/admin/posts", get(admin::posts_list))
         .route("/admin/posts/new", get(admin::post_new))
         .route("/admin/posts/{id}/edit", get(admin::post_edit))
@@ -517,6 +525,16 @@ async fn run() -> anyhow::Result<()> {
         .route("/search", get(web::search))
         // 页面是缓存直出的，浏览量必须单独取一次，否则永远是渲染那一刻的数字
         .route("/views/{id}", get(web::views_json))
+        // 评论由文章页下方的脚本异步加载，不进整页缓存
+        .route("/api/comments/{post_id}", get(comments::list))
+        .route("/api/comments", post(comments::submit))
+        // 开放只读 API（Halo 对标）：单独命名空间，限流独立
+        .route("/api/v1/posts", get(api::posts))
+        .route("/api/v1/posts/{slug}", get(api::post_detail))
+        .route("/api/v1/tags", get(api::tags))
+        .route("/api/v1/search", get(api::search))
+        .route("/api/v1/links", get(api::links))
+        .route("/links", get(web::links_page))
         .route("/feed.xml", get(web::feed))
         // 老读者的订阅地址五花八门，别名一律指向同一个 feed，
         // 从 WordPress / Hexo 迁过来的订阅不会断
@@ -608,6 +626,12 @@ fn flush_views(state: &AppState) -> usize {
     match state.store.add_views(&snapshot) {
         Ok(n) => {
             state.views.settle(&snapshot);
+            // 趋势只记录本次真正落盘的增量，不重复累计。
+            // 这是冷路径（5 分钟一次 + 退出），写库成本可以忽略。
+            let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+            if let Err(err) = state.store.add_daily_views(&day, n as u64) {
+                tracing::warn!("写入浏览量趋势失败: {err:#}");
+            }
             n
         }
         Err(err) => {

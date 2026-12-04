@@ -310,4 +310,124 @@
       })
       .catch(function () { /* 拿不到就保持服务端那个数，不影响阅读 */ });
   }
+
+  /* ---------------- 评论：异步加载 + 纯文本渲染 ---------------- */
+  var commentsRoot = document.getElementById('comments');
+  if (commentsRoot && window.fetch) {
+    var C = {
+      empty: commentsRoot.getAttribute('data-empty') || '',
+      pending: commentsRoot.getAttribute('data-pending') || '',
+      success: commentsRoot.getAttribute('data-success') || '',
+      error: commentsRoot.getAttribute('data-error') || '',
+      rate: commentsRoot.getAttribute('data-rate') || '',
+      required: commentsRoot.getAttribute('data-required') || ''
+    };
+    var list = document.getElementById('comments-list');
+    var form = document.getElementById('comment-form');
+    var message = document.getElementById('comment-message');
+    var postId = commentsRoot.getAttribute('data-post-id') || '';
+
+    function showMessage(text) {
+      if (!message) return;
+      message.textContent = text;
+      message.hidden = false;
+    }
+
+    // 只写入 textContent；链接href只允许 http(s)，服务端也做了同样校验
+    function appendComment(c) {
+      var item = document.createElement('article');
+      item.className = 'comment-item';
+      var head = document.createElement('div');
+      head.className = 'comment-item-head';
+      var who = document.createElement('strong');
+      if (c.website) {
+        var a = document.createElement('a');
+        a.href = c.website;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer nofollow';
+        a.textContent = c.author;
+        who.appendChild(a);
+      } else {
+        who.textContent = c.author;
+      }
+      var time = document.createElement('time');
+      time.textContent = c.date_text || '';
+      head.appendChild(who);
+      head.appendChild(time);
+      var body = document.createElement('p');
+      body.className = 'comment-item-body';
+      body.textContent = c.content; // 纯文本，标签不会被执行
+      item.appendChild(head);
+      item.appendChild(body);
+      list.appendChild(item);
+    }
+
+    fetch('/api/comments/' + encodeURIComponent(postId), {
+      headers: { Accept: 'application/json' },
+      credentials: 'same-origin'
+    })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (data) {
+        if (!data || !data.comments || !data.comments.length) {
+          var p = document.createElement('p');
+          p.className = 'comments-empty';
+          p.textContent = C.empty;
+          list.appendChild(p);
+          return;
+        }
+        data.comments.forEach(appendComment);
+      })
+      .catch(function () { /* 评论加载失败不影响正文阅读 */ });
+
+    if (form) {
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var author = form.querySelector('[name="author"]').value.trim();
+        var content = form.querySelector('[name="content"]').value.trim();
+        if (!author || !content) {
+          showMessage(C.required);
+          return;
+        }
+        // 双提交 CSRF：从 Cookie 读取同源脚本可读的令牌
+        var csrf = '';
+        document.cookie.split(';').forEach(function (part) {
+          var kv = part.trim().split('=');
+          if (kv[0] === 'op_csrf') csrf = decodeURIComponent(kv.slice(1).join('='));
+        });
+        if (!csrf) {
+          showMessage(C.error);
+          return;
+        }
+        var payload = new FormData(form);
+        payload.set('_csrf', csrf);
+        var button = form.querySelector('button[type="submit"]');
+        if (button) button.disabled = true;
+        fetch('/api/comments', { method: 'POST', body: payload, credentials: 'same-origin' })
+          .then(function (res) {
+            if (res.status === 429) { showMessage(C.rate); return null; }
+            return res.ok ? res.json() : null;
+          })
+          .then(function (data) {
+            if (!data) { showMessage(C.error); return; }
+            if (!data.ok) { showMessage(C.error); return; }
+            if (data.pending) {
+              showMessage(C.pending);
+            } else {
+              showMessage(C.success);
+              var empty = list.querySelector('.comments-empty');
+              if (empty) empty.remove();
+              appendComment({
+                author: author,
+                website: form.querySelector('[name="website"]').value.trim(),
+                content: content,
+                date_text: ''
+              });
+            }
+            form.reset();
+          })
+          .catch(function () { showMessage(C.error); })
+          .finally(function () { if (button) button.disabled = false; });
+      });
+    }
+  }
 })();

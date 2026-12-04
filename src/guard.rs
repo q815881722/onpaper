@@ -495,7 +495,10 @@ fn too_many(retry_after: u64, lang: crate::i18n::Lang) -> Response {
 /// 抽成函数是为了能单测这条规则，免得以后改中间件时又被并回额度里。
 #[inline]
 fn rate_exempt(path: &str) -> bool {
-    path == "/healthz" || path.starts_with("/views/")
+    path == "/healthz"
+        || path.starts_with("/views/")
+        // 评论接口自带独立限流（10 分钟 5 条），全站动态额度不要再切一刀
+        || path.starts_with("/api/comments")
 }
 
 /// 全站限速中间件。静态资源单独一档，命中缓存后成本极低，不该跟动态页共用额度。

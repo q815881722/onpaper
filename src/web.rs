@@ -348,6 +348,28 @@ pub async fn tags_index(State(st): State<AppState>, headers: HeaderMap) -> Respo
     })
 }
 
+/* ----------------------------- 友链 ----------------------------- */
+
+pub async fn links_page(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let data = st.data.load();
+    let lang = crate::i18n::from_headers(&headers, &data.settings.language);
+    let key = if lang == crate::i18n::Lang::Zh {
+        "links".to_string()
+    } else {
+        format!("links:{}", lang.code())
+    };
+    render::cached(&st, &key, &headers, || {
+        let links = crate::comments::public_links(&st);
+        let html = render::render(
+            &st,
+            lang,
+            "links.html",
+            context! { site => &data.settings, links => links, nav => "links" },
+        )?;
+        Ok((html, 0, "public, max-age=300"))
+    })
+}
+
 /* ----------------------------- 归档 ----------------------------- */
 
 pub async fn archive(State(st): State<AppState>, headers: HeaderMap) -> Response {

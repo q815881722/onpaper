@@ -103,6 +103,13 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub feed_include_dates: bool,
 
+    /// 是否开放访客评论。关掉后前台不显示评论、接口返回空。
+    #[serde(default = "default_true")]
+    pub comments_enabled: bool,
+    /// 新评论是否需要站长审核后才公开。
+    #[serde(default = "default_true")]
+    pub comments_moderation: bool,
+
     pub updated_at: i64,
 }
 
@@ -145,6 +152,8 @@ impl Default for Settings {
             sitemap_include_posts: true,
             sitemap_lastmod: true,
             feed_include_dates: true,
+            comments_enabled: true,
+            comments_moderation: true,
             updated_at: 0,
         }
     }
@@ -292,6 +301,52 @@ impl SearchDoc {
             body_offset,
         }
     }
+}
+
+/// 访客评论。
+///
+/// 内容按**纯文本**存储与展示：服务端不渲染 HTML、不信任任何标记，
+/// 前端用 `textContent` 写入 DOM。这样 CSP 只需维持现状，
+/// 评论功能不会给 XSS 开任何新口子。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: String,
+    pub post_id: String,
+    pub author: String,
+    /// 可选的联系地址/网站；只用于展示，渲染时强制 nofollow noopener
+    #[serde(default)]
+    pub website: String,
+    pub content: String,
+    pub created_at: i64,
+    /// pending = 待审核，approved = 已公开，spam = 已屏蔽
+    pub status: String,
+    /// 脱敏后的来源 IP，仅后台可见，用于识别刷评论
+    #[serde(default)]
+    pub ip_masked: String,
+}
+
+impl Comment {
+    pub fn is_approved(&self) -> bool {
+        self.status == "approved"
+    }
+    pub fn is_pending(&self) -> bool {
+        self.status == "pending"
+    }
+}
+
+/// 友链。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Link {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub logo: String,
+    pub sort: i64,
+    pub enabled: bool,
+    pub created_at: i64,
 }
 
 /// 内存索引：所有读请求都只走这里，不碰磁盘

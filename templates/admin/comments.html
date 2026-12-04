@@ -1,0 +1,59 @@
+{% extends "admin/layout.html" %}
+
+{% block title %}{{ t('admin.comments.title') }}{% endblock %}
+{% block heading %}{{ t('admin.comments.title') }}{% endblock %}
+
+{% block actions %}{% if ok %}<span class="badge-ok">✓</span>{% endif %}{% endblock %}
+
+{% block content %}
+<p class="panel-note">{{ t('admin.comments.notice') }}</p>
+
+<form method="post" action="/admin/comments/moderate" class="comment-admin-form">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+
+  <section class="panel">
+    <h2 class="panel-title">{{ t('admin.comments.pending') }} ({{ pending | length }})</h2>
+    {% if pending %}
+    <ul class="comment-admin-list">
+      {% for c in pending %}
+      <li class="comment-admin-item">
+        <label class="comment-select">
+          <input type="checkbox" name="ids" value="{{ c.id }}">
+          <span class="comment-meta">{{ c.author }} · {{ c.date_text }} · {{ c.post_title }} · {{ c.ip_masked }}</span>
+        </label>
+        <p class="comment-body">{{ c.content }}</p>
+        {% if c.website %}<a class="comment-site" href="{{ c.website }}" target="_blank" rel="noopener noreferrer nofollow">{{ c.website }}</a>{% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="mini-empty">{{ t('admin.comments.none') }}</p>
+    {% endif %}
+  </section>
+
+  <section class="panel">
+    <h2 class="panel-title">{{ t('admin.comments.approved') }} ({{ approved | length }})</h2>
+    {% if approved %}
+    <ul class="comment-admin-list">
+      {% for c in approved %}
+      <li class="comment-admin-item">
+        <label class="comment-select">
+          <input type="checkbox" name="ids" value="{{ c.id }}">
+          <span class="comment-meta">{{ c.author }} · {{ c.date_text }} · {{ c.post_title }} · {{ c.ip_masked }}</span>
+        </label>
+        <p class="comment-body">{{ c.content }}</p>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="mini-empty">{{ t('admin.comments.none') }}</p>
+    {% endif %}
+  </section>
+
+  <div class="comment-admin-actions">
+    <button class="btn btn-sm" type="submit" name="action" value="approve">{{ t('admin.comments.approve') }}</button>
+    <button class="btn btn-ghost btn-sm" type="submit" name="action" value="spam">{{ t('admin.comments.spam') }}</button>
+    <button class="btn btn-ghost btn-sm" type="submit" name="action" value="delete" onclick="return confirm('{{ t('admin.comments.delete') }}?')">{{ t('admin.comments.delete') }}</button>
+  </div>
+</form>
+{% endblock %}

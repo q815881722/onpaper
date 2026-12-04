@@ -19,7 +19,7 @@
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/assets/icon-192.png">
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="stylesheet" href="/assets/style.css?v=408">
+<link rel="stylesheet" href="/assets/style.css?v=409">
 <script src="/assets/theme.js"></script>
 </head>
 <body data-lang="{{ lang }}">
@@ -34,6 +34,7 @@
       <a href="/"{% if nav == "home" %} class="is-active" aria-current="page"{% endif %}>{{ t('nav.posts') }}</a>
       <a href="/archive"{% if nav == "archive" %} class="is-active" aria-current="page"{% endif %}>{{ t('nav.archive') }}</a>
       <a href="/tags"{% if nav == "tags" %} class="is-active" aria-current="page"{% endif %}>{{ t('nav.tags') }}</a>
+      <a href="/links"{% if nav == "links" %} class="is-active" aria-current="page"{% endif %}>{{ t('nav.links') }}</a>
       <a href="/search"{% if nav == "search" %} class="is-active" aria-current="page"{% endif %}>{{ t('nav.search') }}</a>
       <details class="lang-menu">
         <summary class="lang-toggle" title="{{ t('lang.switch') }}" aria-label="{{ t('lang.switch') }}">{{ lang_short }}</summary>
@@ -67,7 +68,7 @@
     </p>
   </div>
 </footer>
-<script src="/assets/app.js?v=408" defer></script>
+<script src="/assets/app.js?v=409" defer></script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

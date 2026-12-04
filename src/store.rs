@@ -12,6 +12,14 @@ const SLUGS: TableDefinition<&str, &str> = TableDefinition::new("slugs");
 const USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
 const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+/// 评论按 id 存，值里带 post_id；查询时扫表按 post_id 过滤。
+/// 评论量级远小于文章，且只走前台异步接口与后台，不进命中路径。
+const COMMENTS: TableDefinition<&str, &[u8]> = TableDefinition::new("comments");
+/// 友链按 id 存。
+const LINKS: TableDefinition<&str, &[u8]> = TableDefinition::new("links");
+/// 每日浏览量快照：key 是 `YYYY-MM-DD`，value 是当天累计增量。
+/// 由 `flush_views` 落盘时顺手写一条，后台统计面板读它画趋势。
+const DAILY_VIEWS: TableDefinition<&str, &[u8]> = TableDefinition::new("daily_views");
 
 /// redb 封装：写入走这里，读取几乎全在内存索引里完成。
 pub struct Store {
@@ -33,6 +41,9 @@ impl Store {
             txn.open_table(USERS)?;
             txn.open_table(SESSIONS)?;
             txn.open_table(META)?;
+            txn.open_table(COMMENTS)?;
+            txn.open_table(LINKS)?;
+            txn.open_table(DAILY_VIEWS)?;
         }
         txn.commit()?;
 
@@ -359,6 +370,155 @@ impl Store {
 
     pub fn db_size(&self) -> u64 {
         std::fs::metadata(self.dir.join("onpaper.redb")).map(|m| m.len()).unwrap_or(0)
+    }
+
+    /* ------------------------------ 评论 ------------------------------ */
+
+    pub fn put_comment(&self, comment: &Comment) -> Result<()> {
+        let bytes = serde_json::to_vec(comment)?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(COMMENTS)?;
+            table.insert(comment.id.as_str(), bytes.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn get_comment(&self, id: &str) -> Result<Option<Comment>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(COMMENTS)?;
+        Ok(table.get(id)?.map(|g| serde_json::from_slice(g.value())).transpose()?)
+    }
+
+    /// 全量评论。后台按时间倒序展示；前台只取已发布的，过滤在调用方做。
+    pub fn all_comments(&self) -> Result<Vec<Comment>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(COMMENTS)?;
+        let mut out = Vec::new();
+        for item in table.iter()? {
+            let (_, value) = item?;
+            if let Ok(c) = serde_json::from_slice::<Comment>(value.value()) {
+                out.push(c);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_comment(&self, id: &str) -> Result<bool> {
+        let txn = self.db.begin_write()?;
+        let removed = {
+            let mut table = txn.open_table(COMMENTS)?;
+            let existed = table.remove(id)?.is_some();
+            existed
+        };
+        txn.commit()?;
+        Ok(removed)
+    }
+
+    /// 一次事务里批量设置状态（审核通过 / 标记垃圾），避免逐条写。
+    pub fn set_comment_status(&self, ids: &[String], status: &str) -> Result<usize> {
+        let txn = self.db.begin_write()?;
+        let mut updated = 0;
+        {
+            let mut table = txn.open_table(COMMENTS)?;
+            for id in ids {
+                let existing = table.get(id.as_str())?.map(|g| serde_json::from_slice::<Comment>(g.value()).ok());
+                if let Some(Some(mut c)) = existing {
+                    c.status = status.to_string();
+                    let bytes = serde_json::to_vec(&c)?;
+                    table.insert(id.as_str(), bytes.as_slice())?;
+                    updated += 1;
+                }
+            }
+        }
+        txn.commit()?;
+        Ok(updated)
+    }
+
+    /* ------------------------------ 友链 ------------------------------ */
+
+    pub fn put_link(&self, link: &Link) -> Result<()> {
+        let bytes = serde_json::to_vec(link)?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(LINKS)?;
+            table.insert(link.id.as_str(), bytes.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn get_link(&self, id: &str) -> Result<Option<Link>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(LINKS)?;
+        Ok(table.get(id)?.map(|g| serde_json::from_slice(g.value())).transpose()?)
+    }
+
+    pub fn all_links(&self) -> Result<Vec<Link>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(LINKS)?;
+        let mut out = Vec::new();
+        for item in table.iter()? {
+            let (_, value) = item?;
+            if let Ok(link) = serde_json::from_slice::<Link>(value.value()) {
+                out.push(link);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_link(&self, id: &str) -> Result<bool> {
+        let txn = self.db.begin_write()?;
+        let removed = {
+            let mut table = txn.open_table(LINKS)?;
+            let existed = table.remove(id)?.is_some();
+            existed
+        };
+        txn.commit()?;
+        Ok(removed)
+    }
+
+    /* --------------------------- 浏览量趋势 --------------------------- */
+
+    /// 累加某一天的浏览量快照。同一天已有的值相加。
+    pub fn add_daily_views(&self, day: &str, delta: u64) -> Result<()> {
+        if delta == 0 {
+            return Ok(());
+        }
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(DAILY_VIEWS)?;
+            let prev = table
+                .get(day)?
+                .and_then(|g| serde_json::from_slice::<u64>(g.value()).ok())
+                .unwrap_or(0);
+            let bytes = serde_json::to_vec(&prev.saturating_add(delta))?;
+            table.insert(day, bytes.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// 最近 n 天的浏览量（含没有数据的日子，值为 0）。
+    pub fn daily_views(&self, days: usize) -> Result<Vec<(String, u64)>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(DAILY_VIEWS)?;
+        let mut map = std::collections::HashMap::new();
+        for item in table.iter()? {
+            let (key, value) = item?;
+            if let Ok(v) = serde_json::from_slice::<u64>(value.value()) {
+                map.insert(key.value().to_string(), v);
+            }
+        }
+        let mut out = Vec::with_capacity(days);
+        let today = chrono::Utc::now().date_naive();
+        for i in (0..days).rev() {
+            let day = today - chrono::Duration::days(i as i64);
+            let key = day.format("%Y-%m-%d").to_string();
+            out.push((key.clone(), map.get(&key).copied().unwrap_or(0)));
+        }
+        Ok(out)
     }
 }
 

@@ -110,6 +110,10 @@ pub struct SettingsForm {
     #[serde(default)]
     pub feed_include_dates: String,
     #[serde(default)]
+    pub comments_enabled: String,
+    #[serde(default)]
+    pub comments_moderation: String,
+    #[serde(default)]
     pub _csrf: String,
 }
 
@@ -850,6 +854,8 @@ pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(
         settings.sitemap_include_posts = form.sitemap_include_posts.trim() == "1";
         settings.sitemap_lastmod = form.sitemap_lastmod.trim() == "1";
         settings.feed_include_dates = form.feed_include_dates.trim() == "1";
+        settings.comments_enabled = form.comments_enabled.trim() == "1";
+        settings.comments_moderation = form.comments_moderation.trim() == "1";
     }
     settings.updated_at = util::now_secs();
 
@@ -2068,6 +2074,224 @@ fn urlencode(input: &str) -> String {
         }
     }
     out
+}
+
+/* ------------------------------ 评论审核 ------------------------------ */
+
+pub async fn comments_page(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<AdminUser>,
+    Query(q): Query<OkQuery>,
+) -> Response {
+    let csrf = csrf_from(&st, &headers);
+    let data = st.data.load_full();
+    let all = st.store.all_comments().unwrap_or_default();
+    let mut pending = all.iter().filter(|c| c.is_pending()).collect::<Vec<_>>();
+    let mut approved = all.iter().filter(|c| c.is_approved()).collect::<Vec<_>>();
+    pending.sort_by_key(|c| std::cmp::Reverse(c.created_at));
+    approved.sort_by_key(|c| std::cmp::Reverse(c.created_at));
+    let titles: std::collections::HashMap<&str, &str> = data
+        .by_id
+        .iter()
+        .map(|(id, p)| (id.as_str(), p.title.as_str()))
+        .collect();
+    let decorate = |list: Vec<&crate::model::Comment>| -> Vec<serde_json::Value> {
+        list.into_iter()
+            .take(200)
+            .map(|c| {
+                serde_json::json!({
+                    "id": c.id,
+                    "post_title": titles.get(c.post_id.as_str()).copied().unwrap_or("（文章已删除）"),
+                    "post_id": c.post_id,
+                    "author": c.author,
+                    "website": c.website,
+                    "content": c.content,
+                    "date_text": util::fmt_date(c.created_at, crate::i18n::current().unwrap_or(crate::i18n::Lang::Zh)),
+                    "ip_masked": c.ip_masked,
+                })
+            })
+            .collect()
+    };
+    admin_page(
+        &st,
+        "admin/comments.html",
+        context! {
+            site => &data.settings,
+            user => auth.username,
+            csrf => csrf,
+            active => "comments",
+            ok => q.ok.is_some(),
+            pending => decorate(pending),
+            approved => decorate(approved),
+            pending_count => all.iter().filter(|c| c.is_pending()).count(),
+        },
+    )
+}
+
+pub async fn comments_moderate(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<crate::comments::ModerateForm>,
+) -> Response {
+    match crate::comments::moderate(&st, &headers, &form) {
+        Ok(()) => Redirect::to("/admin/comments?ok=1").into_response(),
+        Err(StatusCode::FORBIDDEN) => render::error_page(StatusCode::FORBIDDEN, "表单校验失败"),
+        Err(StatusCode::BAD_REQUEST) => render::error_page(StatusCode::BAD_REQUEST, "无效操作"),
+        Err(_) => render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "操作失败"),
+    }
+}
+
+/* ------------------------------ 友链管理 ------------------------------ */
+
+#[derive(Debug, Deserialize)]
+pub struct LinkForm {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub logo: String,
+    #[serde(default)]
+    pub sort: String,
+    #[serde(default)]
+    pub enabled: String,
+    #[serde(default)]
+    pub _csrf: String,
+}
+
+pub async fn links_page(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<AdminUser>,
+    Query(q): Query<OkQuery>,
+) -> Response {
+    let csrf = csrf_from(&st, &headers);
+    let data = st.data.load_full();
+    let mut links = st.store.all_links().unwrap_or_default();
+    links.sort_by(|a, b| a.sort.cmp(&b.sort).then(a.created_at.cmp(&b.created_at)));
+    admin_page(
+        &st,
+        "admin/links.html",
+        context! {
+            site => &data.settings,
+            user => auth.username,
+            csrf => csrf,
+            active => "links",
+            ok => q.ok.is_some(),
+            links => links,
+        },
+    )
+}
+
+pub async fn links_save(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<LinkForm>,
+) -> Response {
+    if !csrf_ok(&st, &headers, &form._csrf) {
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
+    }
+    let name = limited(&form.name, 60);
+    let url = crate::comments::clean_link_url(&form.url);
+    if name.trim().is_empty() || url.is_empty() {
+        return Redirect::to("/admin/links?error=1").into_response();
+    }
+    let id = if form.id.trim().is_empty() {
+        store::new_id()
+    } else {
+        limited(&form.id, 64)
+    };
+    let link = Link {
+        id,
+        name,
+        url,
+        description: limited(&form.description, 200),
+        logo: crate::comments::clean_link_url(&form.logo),
+        sort: form.sort.trim().parse::<i64>().unwrap_or(0).clamp(-9999, 9999),
+        enabled: form.enabled.trim() == "1",
+        created_at: form_sort_created(&st, &form.id),
+    };
+    if let Err(err) = st.store.put_link(&link) {
+        tracing::error!("保存友链失败: {err:#}");
+        return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
+    }
+    Redirect::to("/admin/links?ok=1").into_response()
+}
+
+/// 编辑时保留原创建时间，新建才用当前时间。
+fn form_sort_created(st: &AppState, id: &str) -> i64 {
+    if id.is_empty() {
+        return util::now_secs();
+    }
+    st.store.get_link(id).ok().flatten().map(|l| l.created_at).unwrap_or_else(util::now_secs)
+}
+
+pub async fn links_delete(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<LinkForm>,
+) -> Response {
+    if !csrf_ok(&st, &headers, &form._csrf) {
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
+    }
+    let id = limited(&form.id, 64);
+    if !id.is_empty() {
+        let _ = st.store.delete_link(&id);
+    }
+    Redirect::to("/admin/links?ok=1").into_response()
+}
+
+/* ------------------------------ 站点统计 ------------------------------ */
+
+pub async fn stats_page(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<AdminUser>,
+) -> Response {
+    let data = st.data.load_full();
+    let trend = st.store.daily_views(30).unwrap_or_default();
+    let max = trend.iter().map(|(_, v)| *v).max().unwrap_or(0).max(1);
+    let bars: Vec<serde_json::Value> = trend
+        .iter()
+        .map(|(day, v)| {
+            serde_json::json!({
+                "day": day,
+                "views": v,
+                "height_pct": (*v * 100 / max) as u64,
+            })
+        })
+        .collect();
+    let mut top: Vec<(String, String, u64)> = data
+        .posts
+        .iter()
+        .map(|p| (p.title.clone(), p.slug.clone(), p.views + st.views.of(&p.id)))
+        .collect::<Vec<_>>();
+    top.sort_by(|a, b| b.2.cmp(&a.2));
+    let top: Vec<serde_json::Value> = top
+        .into_iter()
+        .take(10)
+        .map(|(title, slug, count)| serde_json::json!({ "title": title, "slug": slug, "count": count }))
+        .collect();
+    let total_30d: u64 = trend.iter().map(|(_, v)| *v).sum();
+    admin_page(
+        &st,
+        "admin/stats.html",
+        context! {
+            site => &data.settings,
+            user => auth.username,
+            csrf => csrf_from(&st, &headers),
+            active => "stats",
+            bars => bars,
+            top => top,
+            total_30d => total_30d,
+            pending_comments => st.store.all_comments().map(|c| c.iter().filter(|x| x.is_pending()).count()).unwrap_or(0),
+        },
+    )
 }
 
 /* ------------------------------ 维护 ------------------------------ */

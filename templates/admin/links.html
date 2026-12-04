@@ -1,0 +1,53 @@
+{% extends "admin/layout.html" %}
+
+{% block title %}{{ t('admin.links.title') }}{% endblock %}
+{% block heading %}{{ t('admin.links.title') }}{% endblock %}
+{% block actions %}{% if ok %}<span class="badge-ok">✓</span>{% endif %}{% endblock %}
+
+{% block content %}
+<div class="panel-grid">
+  <section class="panel panel-wide">
+    <h2 class="panel-title">{{ t('admin.links.title') }}</h2>
+    {% if links %}
+    <div class="table-wrap">
+      <table class="admin-table">
+        <thead><tr><th>{{ t('admin.links.name') }}</th><th>{{ t('admin.links.url') }}</th><th>{{ t('admin.links.sort') }}</th><th>{{ t('admin.links.enabled') }}</th><th></th></tr></thead>
+        <tbody>
+          {% for link in links %}
+          <tr>
+            <td>{{ link.name }}</td>
+            <td class="table-url">{{ link.url }}</td>
+            <td>{{ link.sort }}</td>
+            <td>{{ '✓' if link.enabled else '—' }}</td>
+            <td>
+              <form method="post" action="/admin/links/delete" class="inline-form">
+                <input type="hidden" name="_csrf" value="{{ csrf }}">
+                <input type="hidden" name="id" value="{{ link.id }}">
+                <button class="link-btn danger" type="submit" onclick="return confirm('{{ t('admin.links.delete') }}?')">{{ t('admin.links.delete') }}</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="mini-empty">{{ t('admin.links.empty') }}</p>
+    {% endif %}
+  </section>
+
+  <section class="panel">
+    <h2 class="panel-title">{{ t('admin.links.new') }}</h2>
+    <form method="post" action="/admin/links/save" class="stack-form">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <label class="field"><span>{{ t('admin.links.name') }}</span><input type="text" name="name" maxlength="60" required></label>
+      <label class="field"><span>{{ t('admin.links.url') }}</span><input type="url" name="url" maxlength="300" required placeholder="https://"></label>
+      <label class="field"><span>{{ t('admin.links.logo') }}</span><input type="url" name="logo" maxlength="300" placeholder="https://"></label>
+      <label class="field"><span>{{ t('admin.links.desc') }}</span><input type="text" name="description" maxlength="200"></label>
+      <label class="field"><span>{{ t('admin.links.sort') }}</span><input type="number" name="sort" value="0" min="-9999" max="9999"></label>
+      <label class="check-row"><input type="checkbox" name="enabled" value="1" checked> {{ t('admin.links.enabled') }}</label>
+      <button class="btn" type="submit">{{ t('admin.links.save') }}</button>
+    </form>
+  </section>
+</div>
+{% endblock %}

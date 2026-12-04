@@ -615,6 +615,12 @@
   }
 
   function initMisc() {
+    // 统计页的柱状图：CSP 的 style-src 'self' 禁止内联 style，
+    // 高度用 data 属性传递，在这里统一写进 element.style。
+    Array.prototype.forEach.call(document.querySelectorAll('.view-bar[data-h]'), function (bar) {
+      var h = parseInt(bar.getAttribute('data-h'), 10);
+      if (isFinite(h)) bar.style.height = Math.max(0, Math.min(100, h)) + '%';
+    });
     initLangMenu();
     // 媒体库：批量上传后刷新
     var mediaInput = document.getElementById('media-upload');

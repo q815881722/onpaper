@@ -1,6 +1,6 @@
 [package]
 name = "onpaper"
-version = "0.4.11"
+version = "0.4.12"
 edition = "2021"
 description = "纸上 · 高性能 Rust 博客引擎"
 

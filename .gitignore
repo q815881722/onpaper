@@ -2,8 +2,11 @@
 /target
 /data
 /uploads
+/build
 *.redb
 *.log
+*.zip
+docs/shot-*.png
 
 # 本地密钥与配置（.env.example 是模板，保留）
 .env
