@@ -539,22 +539,38 @@ pub fn load_site(store: &Store) -> Result<SiteData> {
             .then_with(|| b.created_at.cmp(&a.created_at))
     });
 
+    let now = crate::util::now_secs();
     let mut posts = Vec::new();
     let mut pages = Vec::new();
     let mut drafts = Vec::new();
-    let mut by_slug = HashMap::new();
-    let mut by_id = HashMap::new();
+    let mut scheduled = Vec::new();
+    let mut by_slug = HashMap::with_capacity(all.len());
+    let mut by_id = HashMap::with_capacity(all.len());
 
+    // 正文只留一份：索引里只记「在哪个 Vec 的第几个」。
     for post in all {
-        by_slug.insert(post.slug.clone(), post.clone());
-        by_id.insert(post.id.clone(), post.clone());
-        if !post.is_published() {
+        let slug = post.slug.clone();
+        let id = post.id.clone();
+        let (area, index) = if !post.is_published() {
+            let i = drafts.len() as u32;
             drafts.push(post);
+            (crate::model::AREA_DRAFT, i)
+        } else if !post.is_live(now) {
+            // 已发布但发布时间还没到：先放待发区，到点由后台任务重建索引
+            let i = scheduled.len() as u32;
+            scheduled.push(post);
+            (crate::model::AREA_SCHEDULED, i)
         } else if post.is_page() {
+            let i = pages.len() as u32;
             pages.push(post);
+            (crate::model::AREA_PAGE, i)
         } else {
+            let i = posts.len() as u32;
             posts.push(post);
-        }
+            (crate::model::AREA_POST, i)
+        };
+        by_slug.insert(slug, crate::model::Slot { area, index });
+        by_id.insert(id, crate::model::Slot { area, index });
     }
 
     let mut counts: HashMap<String, u64> = HashMap::new();
@@ -569,19 +585,38 @@ pub fn load_site(store: &Store) -> Result<SiteData> {
         .collect();
     tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
 
-    // 检索索引在这里一次算好，搜索请求不再重复解析 Markdown
-    let search = posts.iter().chain(pages.iter()).map(SearchDoc::new).collect();
+    // 检索索引与正文统计都在这里一次算好：
+    // 搜索不再重复解析 Markdown，卡片渲染也不必每张重剥纯文本。
+    let mut search = Vec::with_capacity(posts.len() + pages.len());
+    let mut metrics = HashMap::with_capacity(posts.len() + pages.len());
+    for post in posts.iter().chain(pages.iter()) {
+        let doc = SearchDoc::new(post);
+        metrics.insert(
+            post.id.clone(),
+            crate::model::Metrics {
+                minutes: crate::markdown::reading_minutes(&doc.plain),
+                chars: crate::markdown::char_count(&doc.plain),
+            },
+        );
+        search.push(doc);
+    }
+
+    // 最近一篇定时文章的到期时间：后台任务靠它决定何时重建索引。
+    let next_due = scheduled.iter().map(|p| p.published_at).min().unwrap_or(0);
 
     Ok(SiteData {
         settings,
         posts,
         pages,
         drafts,
+        scheduled,
         by_slug,
         by_id,
+        metrics,
         tags,
         search,
-        versions: crate::util::now_secs() as u64,
+        versions: now as u64,
+        next_due,
     })
 }
 
@@ -764,6 +799,35 @@ mod tests {
     /// 改 slug 之后旧映射必须消失，否则旧地址永久 301 到这篇文章，
     /// 而且新文章想用这个 slug 会被判成「已占用」，永远拿不到。
     #[test]
+    #[test]
+    fn future_dated_posts_stay_out_of_the_live_index() {
+        let (store, dir) = temp_store("schedule");
+
+        let now = crate::util::now_secs();
+        let mut live = sample("live");
+        live.published_at = now - 10;
+        store.put_post(&live).unwrap();
+
+        let mut later = sample("later");
+        later.published_at = now + 3600;
+        store.put_post(&later).unwrap();
+
+        let data = load_site(&store).unwrap();
+        assert_eq!(data.posts.len(), 1, "定时文章还不能出现在前台列表");
+        assert_eq!(data.posts[0].slug, "live");
+        assert_eq!(data.scheduled.len(), 1);
+        assert_eq!(data.next_due, now + 3600);
+        assert!(!data.due(now));
+        assert!(data.due(now + 3600));
+        // 索引里查得到（作者还要能编辑），但前台的两个 live_* 访问器都不认它
+        assert!(data.post_by_slug("later").is_some());
+        assert!(data.live_post_by_slug("later").is_none());
+        assert!(data.live_post_by_slug("live").is_some());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn changing_slug_releases_the_old_one() {
         let (store, dir) = temp_store("slug");
 

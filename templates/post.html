@@ -5,6 +5,7 @@
 {% block ogtype %}article{% endblock %}
 {% block ogtitle %}{{ post.title }}{% endblock %}
 {% block ogdesc %}{{ post.html | plain | excerpt(140) }}{% endblock %}
+{% block structured_data %}{% if jsonld %}<script type="application/ld+json">{{ jsonld | safe }}</script>{% endif %}{% endblock %}
 
 {% block content %}
 <div class="progress" aria-hidden="true"><span class="progress-bar"></span></div>

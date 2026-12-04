@@ -361,6 +361,7 @@ const TABLE: &[(&'static str, Entry)] = &[
     ("admin.md.upload", ("图片 / 视频", "Image / video")),
     ("admin.field.status", ("状态", "Status")),
     ("admin.field.kind", ("类型", "Type")),
+    ("admin.field.published_at", ("发布时间（留空为立即发布）", "Publish time (blank = now)")),
     ("admin.kind.post", ("文章", "Post")),
     ("admin.kind.page", ("独立页面", "Page")),
     ("admin.field.tags", ("标签（逗号分隔）", "Tags (comma separated)")),

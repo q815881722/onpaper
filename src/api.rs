@@ -13,6 +13,36 @@ use serde_json::json;
 use crate::model::{Post, SearchDoc, SiteData};
 use crate::AppState;
 
+/// 公开 API 的正文 HTML 缓存。
+///
+/// 只被 `/api/v1/posts/{slug}` 用到，不进页面缓存、不影响命中路径。
+/// 键带 `updated_at`：改稿后时间戳变了，旧条目自然查不到。
+pub struct RenderedCache {
+    map: std::sync::Mutex<std::collections::HashMap<String, (i64, std::sync::Arc<String>)>>,
+}
+
+impl RenderedCache {
+    pub fn new() -> Self {
+        Self { map: std::sync::Mutex::new(std::collections::HashMap::new()) }
+    }
+
+    pub fn get(&self, slug: &str, updated_at: i64) -> Option<std::sync::Arc<String>> {
+        let map = self.map.lock().ok()?;
+        map.get(slug)
+            .filter(|(ts, _)| *ts == updated_at)
+            .map(|(_, html)| html.clone())
+    }
+
+    pub fn put(&self, slug: String, updated_at: i64, html: std::sync::Arc<String>) {
+        let Ok(mut map) = self.map.lock() else { return };
+        // 有界：公开接口不能变成内存持续增长的入口
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(slug, (updated_at, html));
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
     #[serde(default)]
@@ -42,7 +72,9 @@ fn json(status: StatusCode, value: serde_json::Value) -> Response {
     res
 }
 
-fn card(post: &Post, _data: &SiteData) -> serde_json::Value {
+fn card(post: &Post, data: &SiteData) -> serde_json::Value {
+    // 字数用建索引时算好的，别在请求里对全文重跑一次 Markdown 剥离。
+    let metrics = data.metrics_of(&post.id);
     json!({
         "id": post.id,
         "slug": post.slug,
@@ -53,7 +85,8 @@ fn card(post: &Post, _data: &SiteData) -> serde_json::Value {
         "updated_at": post.updated_at,
         "views": post.views,
         "url": format!("/post/{}", post.slug),
-        "word_count": crate::markdown::char_count(&crate::markdown::plain_text(&post.content)),
+        "word_count": metrics.chars,
+        "reading_minutes": metrics.minutes,
     })
 }
 
@@ -63,16 +96,17 @@ pub async fn posts(State(st): State<AppState>, Query(q): Query<ListQuery>) -> Re
     let page = q.page.unwrap_or(1).max(1);
     let per = q.per_page.unwrap_or(10).clamp(1, 50);
     let tag = q.tag.as_deref().unwrap_or("").trim().to_lowercase();
-    let mut list: Vec<&Post> = data
+    // `data.posts` 建索引时就排好了（置顶优先 + 时间倒序），
+    // 而且只含「已发布且定时已到」的文章：过滤不会打乱顺序，
+    // 以前每请求还做一次 N log N 排序纯属白烧。
+    let start = (page - 1).saturating_mul(per);
+    let filtered = data
         .posts
         .iter()
-        .filter(|p| p.is_published() && (tag.is_empty() || p.tags.iter().any(|t| t.to_lowercase() == tag)))
-        .collect();
-    list.sort_by_key(|p| std::cmp::Reverse(p.sort_ts()));
-    let total = list.len();
-    let start = (page - 1).saturating_mul(per).min(total);
-    let end = start.saturating_add(per).min(total);
-    let items: Vec<_> = list[start..end].iter().map(|p| card(p, &data)).collect();
+        .filter(|p| tag.is_empty() || p.tags.iter().any(|t| t.to_lowercase() == tag));
+    let total = if tag.is_empty() { data.posts.len() } else { filtered.clone().count() };
+    let items: Vec<_> = filtered.skip(start).take(per).map(|p| card(p, &data)).collect();
+    let end = start.saturating_add(items.len());
     json(
         StatusCode::OK,
         json!({
@@ -88,16 +122,31 @@ pub async fn posts(State(st): State<AppState>, Query(q): Query<ListQuery>) -> Re
 /// GET /api/v1/posts/{slug} —— 正文按 HTML 返回，与前台渲染一致。
 pub async fn post_detail(State(st): State<AppState>, axum::extract::Path(slug): axum::extract::Path<String>) -> Response {
     let data = st.data.load();
-    match data.by_slug.get(&slug) {
-        Some(p) if p.is_published() && !p.is_page() => {
-            let (html, _toc) = crate::markdown::render(&p.content);
-            let html = crate::media::enhance(&html, &st.media);
+    match data.live_post_by_slug(&slug) {
+        Some(p) => {
+            // 这是公开接口：600 次/分钟就能打出上千次全量 Markdown 渲染。
+            // HTML 按 (slug, updated_at) 缓存，改稿后 updated_at 变了自然失效。
+            let html = match st.api_html.get(&p.slug, p.updated_at) {
+                Some(html) => html,
+                None => {
+                    let content = p.content.clone();
+                    let media = st.media.clone();
+                    let html = tokio::task::block_in_place(|| {
+                        let (html, _toc) = crate::markdown::render(&content);
+                        crate::media::enhance(&html, &media)
+                    });
+                    let html = std::sync::Arc::new(html);
+                    st.api_html.put(p.slug.clone(), p.updated_at, html.clone());
+                    html
+                }
+            };
+            let metrics = data.metrics_of(&p.id);
             json(
                 StatusCode::OK,
                 json!({
                     "post": card(p, &data),
-                    "content": html,
-                    "reading_minutes": crate::markdown::reading_minutes(&crate::markdown::plain_text(&p.content)),
+                    "content": html.as_str(),
+                    "reading_minutes": metrics.minutes,
                 }),
             )
         }
@@ -127,7 +176,10 @@ pub async fn search(State(st): State<AppState>, Query(q): Query<SearchQuery>) ->
     let mut hits: Vec<&SearchDoc> = data
         .search
         .iter()
-        .filter(|d| d.haystack.to_lowercase().contains(&lower))
+        // `haystack` 在建索引时已经是小写，直接子串匹配即可。
+        // 以前这里每请求给每篇文档分配一份全文小写副本，
+        // 全站 500 篇就是每请求几 MB 的临时内存 + 一遍完整大小写转换。
+        .filter(|d| d.haystack.contains(&lower))
         .collect();
     hits.sort_by_key(|d| std::cmp::Reverse(d.ts));
     let total = hits.len();
@@ -136,7 +188,7 @@ pub async fn search(State(st): State<AppState>, Query(q): Query<SearchQuery>) ->
     let end = start.saturating_add(10).min(total);
     let items: Vec<_> = hits[start..end]
         .iter()
-        .filter_map(|d| data.by_slug.get(&d.slug).map(|p| card(p, &data)))
+        .filter_map(|d| data.post_by_slug(&d.slug).map(|p| card(p, &data)))
         .collect();
     json(StatusCode::OK, json!({"query": keyword, "total": total, "results": items}))
 }

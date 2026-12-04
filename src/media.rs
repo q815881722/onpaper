@@ -260,6 +260,20 @@ pub fn probe_image(bytes: &[u8]) -> Option<(u32, u32)> {
 /* ------------------------ markdown 增强 ------------------------ */
 
 /// 给正文里的图片补上尺寸、懒加载；把指向视频的图片语法换成播放器
+/// 取正文里第一张图的 src，用来生成 og:image / 结构化数据。
+/// 没有图就返回 None，分享卡片退化成纯文字卡片。
+pub fn first_image(html: &str) -> Option<String> {
+    let pos = html.find("<img")?;
+    let tag = &html[pos..];
+    let end = tag.find('>')?;
+    let src = attr_value(&tag[..end], "src")?;
+    if src.trim().is_empty() {
+        None
+    } else {
+        Some(src)
+    }
+}
+
 pub fn enhance(html: &str, index: &MediaIndex) -> String {
     if !html.contains("<img") {
         return html.to_string();
@@ -314,6 +328,19 @@ pub fn enhance(html: &str, index: &MediaIndex) -> String {
         if let Some(meta) = &meta {
             if meta.width > 0 && meta.height > 0 && !tag.contains(" width=") {
                 rebuilt.push_str(&format!(" width=\"{}\" height=\"{}\"", meta.width, meta.height));
+            }
+            // srcset：上传时顺手生成了一张 960px 窄图，小屏不用下整张大图。
+            // 手机端图片体积是首屏最大的开销，比任何后端优化都值。
+            if meta.width >= SRCSET_MIN_WIDTH && !tag.contains(" srcset=") {
+                if let Some(v) = variant_rel(rel, SRCSET_WIDTH).and_then(|key| index.get(&key)) {
+                    rebuilt.push_str(&format!(
+                        " srcset=\"/uploads/{} {}w, {} {}w\" sizes=\"(max-width: 820px) 100vw, 760px\"",
+                        escape(&v.path),
+                        SRCSET_WIDTH,
+                        escape(&src),
+                        meta.width
+                    ));
+                }
             }
         }
         let lazy = !first_image;
@@ -388,6 +415,120 @@ pub fn safe_rel_path(path: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/* --------------------------- 上传时压缩 --------------------------- */
+
+/// 上传后重新编码的结果。
+pub struct Optimized {
+    pub bytes: Vec<u8>,
+    pub ext: &'static str,
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 大图上限：超过这个边长就降采样。手机直出 4000px 以上的图放在正文里
+/// 除了拖慢首屏没有任何意义；2560 已经足够 2x 屏全宽显示。
+pub const MAX_SIDE: u32 = 2560;
+/// 只有主图够宽才生成 srcset 小图，免得为了 800px 的图多存一份。
+pub const SRCSET_MIN_WIDTH: u32 = 1280;
+pub const SRCSET_WIDTH: u32 = 960;
+
+fn encode_webp(img: &image::DynamicImage) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut buf)
+        .encode(img.as_bytes(), img.width(), img.height(), img.color().into())
+        .ok()?;
+    Some(buf)
+}
+
+fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
+    let rgb = img.to_rgb8();
+    let mut buf = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality)
+        .encode_image(&rgb)
+        .ok()?;
+    Some(buf)
+}
+
+/// 压缩原图：PNG 走无损 WebP（截图类通常能小 40~70%），
+/// JPEG 降采样后按质量 82 重新编码。只有真的省下 5% 以上才替换，
+/// 否则保留原文件——转码应该是优化，不能变成「越压越大」。
+/// 解码失败返回 None，上传照原样成功。
+pub fn optimize(bytes: &[u8], ext: &str) -> Option<(Optimized, image::DynamicImage)> {
+    use image::GenericImageView;
+    if bytes.len() < 60 * 1024 {
+        return None;
+    }
+    let img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let img = if w.max(h) > MAX_SIDE {
+        let scale = MAX_SIDE as f32 / w.max(h) as f32;
+        img.resize(
+            ((w as f32 * scale) as u32).max(1),
+            ((h as f32 * scale) as u32).max(1),
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        img
+    };
+    let (nw, nh) = img.dimensions();
+    let (data, new_ext, mime) = match ext {
+        "png" => (encode_webp(&img)?, "webp", "image/webp"),
+        "jpg" | "jpeg" => (encode_jpeg(&img, 82)?, "jpg", "image/jpeg"),
+        _ => return None,
+    };
+    // 没有省下 5% 就当没发生
+    if data.len() + data.len() / 20 >= bytes.len() {
+        return None;
+    }
+    Some((
+        Optimized { bytes: data, ext: new_ext, mime, width: nw, height: nh },
+        img,
+    ))
+}
+
+/// 为 srcset 生成一张窄图（默认 960px 宽），格式与主图保持一致。
+pub fn shrink(img: &image::DynamicImage, ext: &'static str, width: u32) -> Option<Optimized> {
+    use image::GenericImageView;
+    let (w, h) = img.dimensions();
+    if w <= width + 160 {
+        return None;
+    }
+    let nh = ((h as u64 * width as u64 / w as u64) as u32).max(1);
+    let small = img.resize_exact(width, nh, image::imageops::FilterType::Lanczos3);
+    let (bytes, mime) = match ext {
+        "webp" => (encode_webp(&small)?, "image/webp"),
+        _ => (encode_jpeg(&small, 80)?, "image/jpeg"),
+    };
+    Some(Optimized { bytes, ext, mime, width, height: nh })
+}
+
+/// 变体命名约定：`20261205/ab12.jpg` → `20261205/ab12-w960.jpg`。
+/// 渲染层只靠这个约定查索引，不需要额外存一份关联表。
+pub fn variant_rel(rel: &str, width: u32) -> Option<String> {
+    let (stem, ext) = rel.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        return None;
+    }
+    Some(format!("{stem}-w{width}.{ext}"))
+}
+
+/// 这个路径是不是派生出来的 srcset 窄图（`xxx-w960.jpg`）。
+/// 媒体库里不该把它当成用户上传的独立文件展示。
+/// 带 `w` 前缀是刻意的：只靠「末尾是数字」会误伤 `holiday-2026.jpg` 这种真实文件名。
+pub fn is_variant(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let Some((stem, _ext)) = name.rsplit_once('.') else { return false };
+    let Some((_, tail)) = stem.rsplit_once('-') else { return false };
+    match tail.strip_prefix('w') {
+        Some(n) => !n.is_empty() && n.len() <= 4 && n.chars().all(|c| c.is_ascii_digit()),
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,5 +543,48 @@ mod tests {
         assert!(out.contains("src=\"https://r2.example.com/a.png\""));
         assert!(out.contains("src=\"/uploads/local.png\""));
         assert_eq!(out.matches("class=\"md-img\"").count(), 2);
+    }
+
+    /// 造一个只有 PNG 头的假文件：probe_image 只读 IHDR 里的宽高。
+    fn fake_png(path: &std::path::Path, w: u32, h: u32) {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend_from_slice(&[0, 0, 0, 13]);
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&w.to_be_bytes());
+        bytes.extend_from_slice(&h.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn wide_images_get_a_srcset_pointing_at_the_narrow_variant() {
+        let dir = std::env::temp_dir().join(format!("onpaper-media-srcset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let up = dir.join("uploads");
+        std::fs::create_dir_all(&up).unwrap();
+        fake_png(&up.join("big.png"), 1600, 900);
+        fake_png(&up.join("big-w960.png"), 960, 540);
+
+        let idx = MediaIndex::load(&dir);
+        let out = enhance(r#"<p><img src="/uploads/big.png" alt="图"></p>"#, &idx);
+        assert!(out.contains("srcset=\"/uploads/big-w960.png 960w, /uploads/big.png 1600w\""), "{out}");
+        assert!(out.contains("width=\"1600\" height=\"900\""), "{out}");
+
+        // 变体不存在时只输出单图，不能生成指向 404 的 srcset
+        let lone = enhance(r#"<p><img src="/uploads/big-w960.png" alt="图"></p>"#, &idx);
+        assert!(!lone.contains("srcset="), "{lone}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn variant_names_follow_the_naming_rule() {
+        assert_eq!(variant_rel("20261205/ab12.png", 960).unwrap(), "20261205/ab12-w960.png");
+        assert_eq!(variant_rel("ab12.jpg", 960).unwrap(), "ab12-w960.jpg");
+        assert!(is_variant("20261205/ab12-w960.png"));
+        assert!(is_variant("ab12-w960.jpg"));
+        // 用户自己上传的、名字里带数字的不算派生图
+        assert!(!is_variant("20261205/ab12.png"));
+        assert!(!is_variant("holiday-2026.jpg"));
     }
 }

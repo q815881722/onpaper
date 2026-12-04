@@ -39,6 +39,18 @@ impl Post {
         self.status == STATUS_PUBLISHED
     }
 
+    /// 定时发布：状态是已发布，但发布时间还在未来。
+    /// `published_at == 0` 的老数据回落到创建时间，不算定时。
+    pub fn is_scheduled_at(&self, now: i64) -> bool {
+        self.is_published() && self.published_at > 0 && self.published_at > now
+    }
+
+    /// 对外可见 = 已发布且定时时间已到。前台所有入口都该用它，
+    /// 不能再只看 `is_published()`，否则把发布时间填到明天的稿子会立刻上线。
+    pub fn is_live(&self, now: i64) -> bool {
+        self.is_published() && !self.is_scheduled_at(now)
+    }
+
     pub fn is_page(&self) -> bool {
         self.kind == KIND_PAGE
     }
@@ -358,15 +370,206 @@ pub struct Link {
     pub created_at: i64,
 }
 
+/// 索引里的定位：`area` 指明正文落在哪个 Vec，`index` 是那里的下标。
+///
+/// 旧结构把 `Post` 直接塞进 `by_slug` 和 `by_id` 两张表，等于每篇正文
+/// 在内存里存了 5 份（本体 + 两个索引 + 全文纯文本 + 小写检索引文）。
+/// 500 篇 30KB 的文章常驻 70~80MB，2GB 机器上纯属浪费。
+/// 现在索引只存 (区域, 下标)，正文只有一份。
+#[derive(Clone, Copy, Debug)]
+pub struct Slot {
+    pub area: u8,
+    pub index: u32,
+}
+
+pub const AREA_POST: u8 = 0;
+pub const AREA_PAGE: u8 = 1;
+pub const AREA_DRAFT: u8 = 2;
+/// 定时待发：已发布但时间还没到，对外不可见。
+pub const AREA_SCHEDULED: u8 = 3;
+
+/// 卡片/详情页要用的正文统计。建索引时顺手算一次，
+/// 渲染每张卡片都重新剥一遍 Markdown 纯文本是白烧 CPU。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Metrics {
+    pub minutes: u32,
+    pub chars: u32,
+}
+
 /// 内存索引：所有读请求都只走这里，不碰磁盘
 pub struct SiteData {
     pub settings: Settings,
+    /// 已发布且时间已到的文章，按「置顶优先 + 时间倒序」排好
     pub posts: Vec<Post>,
     pub pages: Vec<Post>,
     pub drafts: Vec<Post>,
-    pub by_slug: std::collections::HashMap<String, Post>,
-    pub by_id: std::collections::HashMap<String, Post>,
+    /// 定时待发：到点后由后台任务重建索引，自动进入 `posts`
+    pub scheduled: Vec<Post>,
+    pub by_slug: std::collections::HashMap<String, Slot>,
+    pub by_id: std::collections::HashMap<String, Slot>,
+    /// 正文统计（字数/阅读分钟），与 `by_id` 同键
+    pub metrics: std::collections::HashMap<String, Metrics>,
     pub tags: Vec<TagRef>,
     pub search: Vec<SearchDoc>,
     pub versions: u64,
+    /// 最近一篇定时文章的到期时间（0 = 没有待发的）
+    pub next_due: i64,
+}
+
+impl SiteData {
+    /// 按 slug 取一篇（含草稿/页面/定时），只借不复制。
+    #[inline]
+    pub fn post_by_slug(&self, slug: &str) -> Option<&Post> {
+        self.by_slug.get(slug).and_then(|s| self.at(*s))
+    }
+
+    #[inline]
+    pub fn post_by_id(&self, id: &str) -> Option<&Post> {
+        self.by_id.get(id).and_then(|s| self.at(*s))
+    }
+
+    #[inline]
+    fn at(&self, slot: Slot) -> Option<&Post> {
+        match slot.area {
+            AREA_POST => self.posts.get(slot.index as usize),
+            AREA_PAGE => self.pages.get(slot.index as usize),
+            AREA_DRAFT => self.drafts.get(slot.index as usize),
+            AREA_SCHEDULED => self.scheduled.get(slot.index as usize),
+            _ => None,
+        }
+    }
+
+    /// 按 slug 取一篇**对外可见**的文章：只认 `posts` 区。
+    ///
+    /// 索引是按「当前时间」重建的，`posts` 里必然全是已发布且定时已到的文章，
+    /// 草稿与待发稿分别住在 `drafts`/`scheduled`。所以热路径不必再取一次
+    /// `now_secs()` 去比 `published_at`，一个 u8 判断就够——比 v0.4.15 里
+    /// 的 `is_published() && !is_page()` 还少一次字符串比较。
+    #[inline]
+    pub fn live_post_by_slug(&self, slug: &str) -> Option<&Post> {
+        let slot = *self.by_slug.get(slug)?;
+        if slot.area != AREA_POST {
+            return None;
+        }
+        self.posts.get(slot.index as usize)
+    }
+
+    #[inline]
+    pub fn live_post_by_id(&self, id: &str) -> Option<&Post> {
+        let slot = *self.by_id.get(id)?;
+        if slot.area != AREA_POST {
+            return None;
+        }
+        self.posts.get(slot.index as usize)
+    }
+
+    /// 独立页面版本：只认 `pages` 区。
+    #[inline]
+    pub fn live_page_by_slug(&self, slug: &str) -> Option<&Post> {
+        let slot = *self.by_slug.get(slug)?;
+        if slot.area != AREA_PAGE {
+            return None;
+        }
+        self.pages.get(slot.index as usize)
+    }
+
+    /// 预计算的正文统计；查不到时回退到 0（调用方可自行兜底）。
+    #[inline]
+    pub fn metrics_of(&self, id: &str) -> Metrics {
+        self.metrics.get(id).copied().unwrap_or_default()
+    }
+
+    /// 定时文章到点了吗？后台每 30 秒问一次，到了就重建索引。
+    #[inline]
+    pub fn due(&self, now: i64) -> bool {
+        self.next_due > 0 && now >= self.next_due
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn post(status: &str, published_at: i64) -> Post {
+        Post {
+            id: "1".into(),
+            slug: "s".into(),
+            title: "t".into(),
+            excerpt: String::new(),
+            content: String::new(),
+            tags: Vec::new(),
+            status: status.into(),
+            kind: KIND_POST.into(),
+            created_at: 100,
+            updated_at: 100,
+            published_at,
+            views: 0,
+            lead: String::new(),
+        }
+    }
+
+    #[test]
+    fn scheduled_posts_wait_for_their_time() {
+        let p = post(STATUS_PUBLISHED, 1_000);
+        assert!(p.is_scheduled_at(999));
+        assert!(!p.is_live(999));
+        // 到点之后立刻可见
+        assert!(!p.is_scheduled_at(1_000));
+        assert!(p.is_live(1_000));
+    }
+
+    #[test]
+    fn draft_and_legacy_posts_keep_old_behaviour() {
+        assert!(!post(STATUS_DRAFT, 0).is_live(10));
+        // 老数据没有 published_at，回落到创建时间，不能因为新逻辑变成「定时」
+        let old = post(STATUS_PUBLISHED, 0);
+        assert!(!old.is_scheduled_at(10));
+        assert!(old.is_live(10));
+    }
+
+    #[test]
+    fn live_accessors_only_see_the_published_area() {
+        let mut live = post(STATUS_PUBLISHED, 1);
+        live.slug = "live".into();
+        live.id = "1".into();
+        let mut later = post(STATUS_PUBLISHED, 9_999);
+        later.slug = "later".into();
+        later.id = "2".into();
+        let mut page = post(STATUS_PUBLISHED, 1);
+        page.slug = "about".into();
+        page.id = "3".into();
+        page.kind = KIND_PAGE.into();
+
+        let mut data = SiteData {
+            settings: Settings::default(),
+            posts: vec![live],
+            pages: vec![page],
+            drafts: Vec::new(),
+            scheduled: vec![later],
+            by_slug: Default::default(),
+            by_id: Default::default(),
+            metrics: Default::default(),
+            tags: Vec::new(),
+            search: Vec::new(),
+            versions: 0,
+            next_due: 0,
+        };
+        data.by_slug.insert("live".into(), Slot { area: AREA_POST, index: 0 });
+        data.by_slug.insert("later".into(), Slot { area: AREA_SCHEDULED, index: 0 });
+        data.by_slug.insert("about".into(), Slot { area: AREA_PAGE, index: 0 });
+        data.by_id.insert("1".into(), Slot { area: AREA_POST, index: 0 });
+        data.by_id.insert("2".into(), Slot { area: AREA_SCHEDULED, index: 0 });
+
+        assert_eq!(data.live_post_by_slug("live").map(|p| p.id.as_str()), Some("1"));
+        assert_eq!(data.live_post_by_id("1").map(|p| p.slug.as_str()), Some("live"));
+        // 待发稿与页面都不该被当成文章
+        assert!(data.live_post_by_slug("later").is_none());
+        assert!(data.live_post_by_slug("about").is_none());
+        assert!(data.live_post_by_id("2").is_none());
+        // 页面访问器只认页面区
+        assert_eq!(data.live_page_by_slug("about").map(|p| p.id.as_str()), Some("3"));
+        assert!(data.live_page_by_slug("live").is_none());
+        // 作者编辑用的宽松访问器仍然拿得到待发稿
+        assert!(data.post_by_slug("later").is_some());
+    }
 }

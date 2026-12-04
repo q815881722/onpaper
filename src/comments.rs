@@ -97,9 +97,8 @@ pub async fn list(
     // 只允许真实存在的已发布文章，避免拿评论接口枚举任意 id
     {
         let data = st.data.load();
-        match data.by_id.get(&post_id) {
-            Some(p) if p.is_published() && !p.is_page() => {}
-            _ => return json_response(StatusCode::NOT_FOUND, json!({"error": "not found"})),
+        if data.live_post_by_id(&post_id).is_none() {
+            return json_response(StatusCode::NOT_FOUND, json!({"error": "not found"}));
         }
     }
     if !st.data.load().settings.comments_enabled {
@@ -180,9 +179,8 @@ pub async fn submit(
     // 三、目标文章必须存在且已发布
     {
         let data = st.data.load();
-        match data.by_id.get(&form.post_id) {
-            Some(p) if p.is_published() && !p.is_page() => {}
-            _ => return json_response(StatusCode::NOT_FOUND, json!({"error": "not found"})),
+        if data.live_post_by_id(&form.post_id).is_none() {
+            return json_response(StatusCode::NOT_FOUND, json!({"error": "not found"}));
         }
         if !data.settings.comments_enabled {
             return json_response(StatusCode::FORBIDDEN, json!({"error": "disabled"}));

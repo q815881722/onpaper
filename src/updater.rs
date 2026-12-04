@@ -256,23 +256,55 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 原子替换目录：`staged` 上位到 `live`，旧的 `live` 存进 `saved`。
-/// 任何一步失败都用临时名把旧目录还原，不会留下「半新半旧」的站点。
+/// 原子替换目录：新的 `staged` 上位到 `live`，旧的 `live` 归档进 `saved`。
+///
+/// 以前旧目录先被 rename 到 `data/.updates/backup/templates-swap`，
+/// 再让 staged 上位。这条链有两个隐患，真实环境里踩到过「替换 templates 失败」：
+/// ① 旧目录挪进 data 目录，data 单独挂盘时 rename 直接 EXDEV；
+/// ② 最后一步「归档」失败会让整体报错，可其实新目录已经装好了。
+/// 现在旧目录只在 live 旁边改名（必然同文件系统），归档失败只记日志。
 fn swap_dir(staged: &Path, live: &Path, saved: &Path) -> Result<()> {
-    let tmp = saved.with_file_name(format!("{}-swap", saved.file_name().unwrap_or_default().to_string_lossy()));
+    let name = live
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "dir".to_string());
+    let tmp = live.with_file_name(format!(".{name}.old"));
     let _ = std::fs::remove_dir_all(&tmp);
-    let _ = std::fs::remove_dir_all(saved);
+
     if live.exists() {
-        std::fs::rename(live, &tmp)?;
+        std::fs::rename(live, &tmp).with_context(|| {
+            format!("无法移开旧 {name} 目录（被占用或权限不足）")
+        })?;
     }
+
     if let Err(err) = std::fs::rename(staged, live) {
-        if tmp.exists() {
-            let _ = std::fs::rename(&tmp, live);
+        // 跨设备时 rename 必然失败，退回「复制 + 删除」仍然能装好
+        match copy_dir(staged, live) {
+            Ok(()) => {
+                let _ = std::fs::remove_dir_all(staged);
+                tracing::warn!("{name} 目录 rename 失败（{err}），已改用复制方式安装");
+            }
+            Err(copy_err) => {
+                // 不能把站点停在「没有 templates」的状态：先清半成品再还原旧目录
+                let _ = std::fs::remove_dir_all(live);
+                if tmp.exists() {
+                    let _ = std::fs::rename(&tmp, live);
+                }
+                return Err(copy_err)
+                    .with_context(|| format!("替换 {name} 失败（rename 也失败：{err}）"));
+            }
         }
-        return Err(err.into());
     }
+
+    // 归档旧目录只影响回滚，不该让安装失败。
+    let _ = std::fs::remove_dir_all(saved);
     if tmp.exists() {
-        std::fs::rename(&tmp, saved)?;
+        if std::fs::rename(&tmp, saved).is_err() {
+            if let Err(err) = copy_dir(&tmp, saved) {
+                tracing::warn!("归档旧 {name} 目录失败，回滚副本可能不完整: {err:#}");
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
     Ok(())
 }
@@ -318,6 +350,17 @@ pub fn install(data_dir: &Path) -> Result<BundleInfo> {
     }
 
     std::fs::write(root.join("needs-restart"), version.text())?;
+    // 装完立刻清掉「待安装」标记。以前 staging/ 里的 VERSION 会一直留着，
+    // 后台状态就一直显示「已暂存 X.X.X，等待安装」——用户以为没装成功，
+    // 反复点「安装更新」，每点一次就把模板再翻一遍、备份再写一份。
+    // Windows 上的 replace-me.exe 要留到下次启动才替换，所以那里只删版本标记。
+    if cfg!(windows) {
+        for name in ["VERSION", "STAGED_VERSION"] {
+            let _ = std::fs::remove_file(staging.join(name));
+        }
+    } else if let Err(err) = std::fs::remove_dir_all(&staging) {
+        tracing::warn!("清理暂存目录失败: {err:#}");
+    }
     Ok(BundleInfo { version, files: 0 })
 }
 
@@ -568,6 +611,49 @@ mod tests {
 
         let no_version = zip_write(&[("templates/index.html".to_string(), b"x".to_vec())]).unwrap();
         assert!(stage(&root, &no_version).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swap_dir_replaces_templates_and_archives_the_old_copy() {
+        let root = std::env::temp_dir().join(format!("onpaper-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let live = root.join("templates");
+        let staged = root.join("data/.updates/staging/templates");
+        let saved = root.join("data/.updates/backup/templates");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("a.html"), "old").unwrap();
+        std::fs::create_dir_all(staged.join("sub")).unwrap();
+        std::fs::write(staged.join("a.html"), "new").unwrap();
+        std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+
+        swap_dir(&staged, &live, &saved).unwrap();
+        assert_eq!(std::fs::read_to_string(live.join("a.html")).unwrap(), "new");
+        assert!(live.join("sub").is_dir(), "新目录要整棵上位");
+        assert_eq!(std::fs::read_to_string(saved.join("a.html")).unwrap(), "old");
+        assert!(!staged.exists());
+        // 临时名必须清理干净，别在站点根目录留下 .templates.old
+        assert!(!root.join(".templates.old").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swap_dir_restores_the_site_when_staged_is_missing() {
+        let root = std::env::temp_dir().join(format!("onpaper-swap-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let live = root.join("templates");
+        let staged = root.join("data/.updates/staging/templates");
+        let saved = root.join("data/.updates/backup/templates");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("a.html"), "old").unwrap();
+        std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+
+        // 暂存目录不存在时替换一定失败，但绝不能把站点的模板弄丢
+        assert!(swap_dir(&staged, &live, &saved).is_err());
+        assert_eq!(std::fs::read_to_string(live.join("a.html")).unwrap(), "old");
+        assert!(!root.join(".templates.old").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

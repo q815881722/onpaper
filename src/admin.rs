@@ -61,6 +61,9 @@ pub struct PostForm {
     pub status: String,
     #[serde(default)]
     pub kind: String,
+    /// `datetime-local` 提交的发布时间，留空表示「立即」。
+    #[serde(default)]
+    pub published_at: String,
     #[serde(default)]
     pub _csrf: String,
 }
@@ -457,7 +460,7 @@ pub async fn dashboard(
         .top(5)
         .into_iter()
         .filter_map(|(id, count)| {
-            data.by_id.get(&id).map(|p| {
+            data.post_by_id(&id).map(|p| {
                 serde_json::json!({ "title": p.title, "slug": p.slug, "count": count })
             })
         })
@@ -520,7 +523,8 @@ pub async fn posts_list(
     let iter: Vec<&Post> = match filter.as_str() {
         "draft" => data.drafts.iter().collect(),
         "page" => data.pages.iter().collect(),
-        _ => data.posts.iter().collect(),
+        // 「已发布」列表里也要把定时待发的带出来，否则作者保存后再也找不到它。
+        _ => data.posts.iter().chain(data.scheduled.iter()).collect(),
     };
     for post in iter {
         rows.push(serde_json::json!({
@@ -547,7 +551,7 @@ pub async fn posts_list(
             rows => rows,
             filter => filter,
             counts => context! {
-                published => data.posts.len(),
+                published => data.posts.len() + data.scheduled.len(),
                 drafts => data.drafts.len(),
                 pages => data.pages.len(),
             },
@@ -606,6 +610,7 @@ pub async fn post_new(
                 "id": "", "title": "", "slug": "", "excerpt": "", "lead": "",
                 "content": "", "tags": "", "status": "published", "kind": "post",
             }),
+            published_at => "",
             is_new => true,
             message => "",
         },
@@ -622,7 +627,7 @@ pub async fn post_edit(
     let user = auth.username;
     let csrf = csrf_from(&st, &headers);
     let data = st.data.load_full();
-    let post = match data.by_id.get(&id) {
+    let post = match data.post_by_id(&id) {
         Some(p) => p.clone(),
         None => return render::error_page(StatusCode::NOT_FOUND, "文章不存在"),
     };
@@ -645,6 +650,8 @@ pub async fn post_edit(
                 "status": post.status,
                 "kind": post.kind,
             }),
+            // 发布时间用 datetime-local 的本地格式回填；填未来时间即定时发布
+            published_at => util::fmt_local_input(post.published_at),
             is_new => false,
             ok => q.ok.is_some(),
             message => "",
@@ -726,6 +733,10 @@ pub async fn post_save(State(st): State<AppState>, headers: HeaderMap, Form(form
         form.excerpt.trim().to_string()
     };
 
+    // 定时发布：填了未来时间就先存着，前台不可见，到点由后台任务自动上线。
+    if let Some(ts) = util::parse_local_input(&form.published_at) {
+        post.published_at = ts;
+    }
     if post.status == STATUS_PUBLISHED && post.published_at == 0 {
         post.published_at = now;
     }
@@ -1132,7 +1143,11 @@ pub async fn update_check(State(st): State<AppState>, headers: HeaderMap) -> Res
                 "newer": newer,
             }))
         }
-        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Ok(Err(err)) => {
+            // 打全链路：只有外层上下文的话，真实 errno 会永远看不到
+            tracing::error!("更新操作失败: {err:#}");
+            json_error(StatusCode::BAD_REQUEST, &format!("{err:#}"))
+        }
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "检查更新任务失败"),
     }
 }
@@ -1161,7 +1176,11 @@ pub async fn update_download(
             "version": info.version.text(),
             "files": info.files,
         })),
-        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Ok(Err(err)) => {
+            // 打全链路：只有外层上下文的话，真实 errno 会永远看不到
+            tracing::error!("更新操作失败: {err:#}");
+            json_error(StatusCode::BAD_REQUEST, &format!("{err:#}"))
+        }
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "下载任务失败"),
     }
 }
@@ -1217,6 +1236,12 @@ pub async fn update_upload(
                         }
                     }
                 }
+                // 必须显式 flush 再关闭：tokio 的 File 在 drop 时只是把关闭丢给
+                // 阻塞线程池，紧接着的 `std::fs::read(&tmp)` 可能读到还没落盘的
+                // 尾巴。实测过一个 4MB 的更新包偶尔缺末尾的 EOCD，报「找不到
+                // zip 目录」，隔几秒重传又好了——就是这条竞态。
+                let _ = file.flush().await;
+                drop(file);
                 if too_large || read_failed {
                     break;
                 }
@@ -1267,7 +1292,10 @@ pub async fn update_upload(
         })),
         Ok(Err(err)) => {
             let _ = std::fs::remove_file(&tmp);
-            json_error(StatusCode::BAD_REQUEST, &err.to_string())
+            {
+                tracing::error!("更新包处理失败: {err:#}");
+                json_error(StatusCode::BAD_REQUEST, &format!("{err:#}"))
+            }
         }
         Err(_) => {
             let _ = std::fs::remove_file(&tmp);
@@ -1292,8 +1320,17 @@ pub async fn update_install(
             crate::updater::spawn_restart(st.shutdown.clone());
             json_ok(serde_json::json!({ "ok": true, "version": info.version.text() }))
         }
-        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, &err.to_string()),
-        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "安装任务失败"),
+        // `{:#}` 才会把 anyhow 的上下文链一路打出来。以前只回 `to_string()`，
+        // 界面上永远只有一个「替换 templates 失败」，底层 errno 被吞掉，
+        // 变成彻底没法排查的黑盒。
+        Ok(Err(err)) => {
+            tracing::error!("安装更新失败: {err:#}");
+            json_error(StatusCode::BAD_REQUEST, &format!("{err:#}"))
+        }
+        Err(err) => {
+            tracing::error!("安装任务失败: {err}");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "安装任务失败")
+        }
     }
 }
 
@@ -1312,7 +1349,11 @@ pub async fn update_rollback(
             crate::updater::spawn_restart(st.shutdown.clone());
             json_ok(serde_json::json!({ "ok": true, "version": version }))
         }
-        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Ok(Err(err)) => {
+            // 打全链路：只有外层上下文的话，真实 errno 会永远看不到
+            tracing::error!("更新操作失败: {err:#}");
+            json_error(StatusCode::BAD_REQUEST, &format!("{err:#}"))
+        }
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "回滚任务失败"),
     }
 }
@@ -1459,51 +1500,114 @@ pub async fn upload(
             return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "不支持的文件类型");
         }
 
-        let file_name = format!("{}.{ext}", security::random_hex(8));
+        // ---- 图片压缩：PNG → 无损 WebP，JPEG 降采样后按质量 82 重编码 ----
+        // 转码是锦上添花：任何一步失败都退回原图，上传不能因此失败。
+        let mut out_ext: &'static str = ext;
+        let mut out_mime = mime.to_string();
+        let mut out_size = total;
+        let mut out_bytes: Option<Vec<u8>> = None;
+        let mut narrow: Option<media::Optimized> = None;
+        let mut out_dims: Option<(u32, u32)> = None;
+
+        if mime.starts_with("image/") && matches!(ext, "png" | "jpg") && total <= 64 * 1024 * 1024 {
+            if let Ok(raw) = tokio::fs::read(&tmp).await {
+                let src_ext = ext.to_string();
+                let job = tokio::task::spawn_blocking(move || {
+                    let (opt, img) = media::optimize(&raw, &src_ext)?;
+                    let fmt = opt.ext;
+                    let small = if img.width() >= media::SRCSET_MIN_WIDTH {
+                        media::shrink(&img, fmt, media::SRCSET_WIDTH)
+                    } else {
+                        None
+                    };
+                    Some((opt, small))
+                })
+                .await;
+                if let Ok(Some((opt, small))) = job {
+                    out_ext = opt.ext;
+                    out_mime = opt.mime.to_string();
+                    out_size = opt.bytes.len() as u64;
+                    out_dims = Some((opt.width, opt.height));
+                    out_bytes = Some(opt.bytes);
+                    narrow = small;
+                }
+            }
+        }
+
+        let stem = security::random_hex(8);
+        let file_name = format!("{stem}.{out_ext}");
         let dest = dir.join(&file_name);
-        if tokio::fs::rename(&tmp, &dest).await.is_err() {
+        let stored = match out_bytes {
+            Some(bytes) => {
+                let ok = tokio::fs::write(&dest, &bytes).await.is_ok();
+                let _ = tokio::fs::remove_file(&tmp).await;
+                ok
+            }
+            None => tokio::fs::rename(&tmp, &dest).await.is_ok(),
+        };
+        if !stored {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "保存文件失败");
         }
-        // 已经改名成正式文件，守卫不要再删了（它盯的是 .part）
+        // 已经落成正式文件，守卫不要再删了（它盯的是 .part）
         guard.armed = false;
 
-        let (width, height) = if mime.starts_with("image/") {
-            // 只读文件头（512KB 足够覆盖 PNG/GIF/WebP 头与 JPEG 的 SOF 段）
-            let probed = read_head(&dest, 512 * 1024)
-                .await
-                .as_deref()
-                .and_then(media::probe_image);
-            match probed {
-                Some((w, h)) if (1..=20000).contains(&w) && (1..=20000).contains(&h) => (w, h),
-                Some(_) => {
-                    let _ = tokio::fs::remove_file(&dest).await;
-                    return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "图片尺寸异常，已拒绝");
+        let (width, height) = match out_dims {
+            Some((w, h)) => (w, h),
+            None if out_mime.starts_with("image/") => {
+                // 只读文件头（512KB 足够覆盖 PNG/GIF/WebP 头与 JPEG 的 SOF 段）
+                let probed = read_head(&dest, 512 * 1024)
+                    .await
+                    .as_deref()
+                    .and_then(media::probe_image);
+                match probed {
+                    Some((w, h)) if (1..=20000).contains(&w) && (1..=20000).contains(&h) => (w, h),
+                    Some(_) => {
+                        let _ = tokio::fs::remove_file(&dest).await;
+                        return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "图片尺寸异常，已拒绝");
+                    }
+                    // 这几种格式不做尺寸解析，交给浏览器
+                    None if matches!(out_ext, "svg" | "avif" | "heic") => (0, 0),
+                    None => {
+                        let _ = tokio::fs::remove_file(&dest).await;
+                        return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "图片文件损坏或不完整");
+                    }
                 }
-                // 这几种格式不做尺寸解析，交给浏览器
-                None if matches!(ext, "svg" | "avif" | "heic") => (0, 0),
-                None => {
-                    let _ = tokio::fs::remove_file(&dest).await;
-                    return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "图片文件损坏或不完整");
-                }
-            }        } else {
-            (0, 0)
+            }
+            None => (0, 0),
         };
 
         let rel = format!("{stamp}/{file_name}");
+        let created = util::now_secs();
         st.media.insert(media::MediaMeta {
             path: rel.clone(),
-            size: total,
-            mime: mime.to_string(),
+            size: out_size,
+            mime: out_mime.clone(),
             width,
             height,
-            created: util::now_secs(),
+            created,
         });
+        // 窄图只为 srcset 存在：单独落一份并登记进索引，不改变返回给前端的 url
+        if let Some(small) = narrow {
+            if let Some(vrel) = media::variant_rel(&rel, media::SRCSET_WIDTH) {
+                let vfull = st.cfg.data_dir.join("uploads").join(&vrel);
+                if tokio::fs::write(&vfull, &small.bytes).await.is_ok() {
+                    st.media.insert(media::MediaMeta {
+                        path: vrel,
+                        size: small.bytes.len() as u64,
+                        mime: small.mime.to_string(),
+                        width: small.width,
+                        height: small.height,
+                        created,
+                    });
+                }
+            }
+        }
         saved.push(serde_json::json!({
             "url": format!("/uploads/{rel}"),
             "width": width,
             "height": height,
-            "mime": mime,
-            "size": total,
+            "mime": out_mime,
+            "size": out_size,
         }));
     }
 
@@ -1556,7 +1660,13 @@ pub async fn media_page(
     let user = auth.username;
     let csrf = csrf_from(&st, &headers);
     let data = st.data.load_full();
-    let items = st.media.list();
+    // srcset 窄图是上传时派生的，媒体库列表里不单列（删主图时一起删）
+    let items: Vec<_> = st
+        .media
+        .list()
+        .into_iter()
+        .filter(|m| !media::is_variant(&m.path))
+        .collect();
     let used: Vec<serde_json::Value> = items
         .iter()
         .map(|item| {
@@ -1566,6 +1676,7 @@ pub async fn media_page(
                 .iter()
                 .chain(data.pages.iter())
                 .chain(data.drafts.iter())
+                .chain(data.scheduled.iter())
                 .filter(|p| p.content.contains(&needle))
                 .count();
             serde_json::json!({
@@ -1617,6 +1728,12 @@ pub async fn media_delete(
     let full = st.cfg.data_dir.join("uploads").join(&rel);
     if let Err(err) = tokio::fs::remove_file(&full).await {
         tracing::warn!("删除文件失败 {rel}: {err}");
+    }
+    // srcset 窄图跟着主图一起删，避免留下永远没人引用的残片
+    if let Some(vrel) = media::variant_rel(&rel, media::SRCSET_WIDTH) {
+        let vfull = st.cfg.data_dir.join("uploads").join(&vrel);
+        let _ = tokio::fs::remove_file(&vfull).await;
+        st.media.remove(&vrel);
     }
     st.media.remove(&rel);
     redirect_with("/admin/media", "1")
@@ -1832,7 +1949,7 @@ pub async fn backup_page(
             detail => q.detail,
             snapshots => snapshots,
             stats => context! {
-                posts => data.posts.len() + data.pages.len() + data.drafts.len(),
+                posts => data.posts.len() + data.pages.len() + data.drafts.len() + data.scheduled.len(),
                 media_count => media_count,
                 media_size => util::human_size(media_bytes),
                 db_size => util::human_size(st.store.db_size()),
@@ -2129,9 +2246,12 @@ pub async fn comments_page(
     pending.sort_by_key(|c| std::cmp::Reverse(c.created_at));
     approved.sort_by_key(|c| std::cmp::Reverse(c.created_at));
     let titles: std::collections::HashMap<&str, &str> = data
-        .by_id
+        .posts
         .iter()
-        .map(|(id, p)| (id.as_str(), p.title.as_str()))
+        .chain(data.pages.iter())
+        .chain(data.drafts.iter())
+        .chain(data.scheduled.iter())
+        .map(|p| (p.id.as_str(), p.title.as_str()))
         .collect();
     let decorate = |list: Vec<&crate::model::Comment>| -> Vec<serde_json::Value> {
         list.into_iter()

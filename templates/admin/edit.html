@@ -65,6 +65,11 @@
             <option value="page"{% if post.kind == "page" %} selected{% endif %}>{{ t('admin.kind.page') }}</option>
           </select>
         </label>
+        <label class="field">
+          <span>{{ t('admin.field.published_at') }}</span>
+          {# 留空 = 立即发布；填未来时间 = 定时发布，到点自动上线 #}
+          <input type="datetime-local" name="published_at" value="{{ published_at }}">
+        </label>
       </div>
 
       <div class="side-block">

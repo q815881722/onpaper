@@ -1,6 +1,6 @@
 [package]
 name = "onpaper"
-version = "0.4.15"
+version = "0.4.16"
 edition = "2021"
 description = "纸上 · 高性能 Rust 博客引擎"
 
@@ -27,6 +27,9 @@ mime_guess = "2"
 anyhow = "1"
 brotli = "7"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# 只为了上传时把 PNG/JPEG 压成 WebP / 降采样。
+# 纯 Rust 实现，musl 静态链接和 Docker 交叉编译都不受影响。
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [profile.release]
 opt-level = 3

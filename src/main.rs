@@ -73,6 +73,8 @@ pub struct Inner {
     pub login: Arc<guard::LoginGuard>,
     pub shield: Arc<guard::Shield>,
     pub views: Arc<views::ViewCounter>,
+    /// 公开 API 的单篇渲染缓存（只在 API 路径上读写，热路径不碰）。
+    pub api_html: Arc<api::RenderedCache>,
     /// 浏览量落盘的串行闸门。
     /// 定时任务与退出路径都会「快照 → 写库 → 扣减」，两条路径若同时跑，
     /// 同一批增量会被写两遍（DB 多算），扣减也会互相踩。
@@ -382,6 +384,7 @@ async fn run() -> anyhow::Result<()> {
             env_or("ONPAPER_RATE_ASSETS", "2400").parse().unwrap_or(2400),
         ),
         views: Arc::new(views::ViewCounter::new()),
+        api_html: Arc::new(api::RenderedCache::new()),
         views_flush: std::sync::Mutex::new(()),
         base_url_cell: Arc::new(ArcSwap::from_pointee(String::new())),
         shutdown: Arc::new(tokio::sync::Notify::new()),
@@ -450,6 +453,28 @@ async fn run() -> anyhow::Result<()> {
                     Err(err) => tracing::warn!("生成快照失败: {err:#}"),
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
+            }
+        });
+    }
+
+    // 后台任务：每 30 秒看一眼定时文章有没有到点。
+    // 索引是按「当前时间」建的，如果不重建，把发布时间填到明天的那篇
+    // 明天也不会自动上线。只读一个 i64 比较，没到点什么都不做。
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let due = {
+                    let data = state.data.load();
+                    data.due(crate::util::now_secs())
+                };
+                if due {
+                    tracing::info!("定时文章到点，重建索引");
+                    state.reload().await;
+                }
             }
         });
     }

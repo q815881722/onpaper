@@ -65,6 +65,7 @@ pub fn export_json(data: &SiteData, media: &[MediaMeta]) -> Result<Vec<u8>> {
         .iter()
         .chain(data.pages.iter())
         .chain(data.drafts.iter())
+                .chain(data.scheduled.iter())
         .cloned()
         .collect();
     posts.sort_by(|a, b| b.sort_ts().cmp(&a.sort_ts()));
@@ -86,6 +87,7 @@ pub fn export_zip(data: &SiteData, media: &[MediaMeta]) -> Result<Vec<u8>> {
         .iter()
         .chain(data.pages.iter())
         .chain(data.drafts.iter())
+                .chain(data.scheduled.iter())
         .cloned()
         .collect();
     posts.sort_by(|a, b| b.sort_ts().cmp(&a.sort_ts()));
@@ -549,7 +551,7 @@ pub fn apply(store: &Store, data: &SiteData, imported: Imported, replace: bool) 
         }
         let desired = if post.slug.trim().is_empty() { &post.title } else { &post.slug };
         let base = crate::markdown::slugify(desired);
-        let existing = data.by_slug.get(&post.slug).cloned();
+        let existing = data.post_by_slug(&post.slug).cloned();
         let mut record = post;
         match existing {
             Some(old) if !replace => {

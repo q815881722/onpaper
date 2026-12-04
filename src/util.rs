@@ -113,7 +113,6 @@ pub fn fmt_datetime(ts: i64) -> String {
 }
 
 /// 2026-11-28T14:03:05+08:00
-#[allow(dead_code)]
 pub fn fmt_rfc3339(ts: i64) -> String {
     local(ts, crate::i18n::Lang::Zh).to_rfc3339()
 }
@@ -160,4 +159,33 @@ pub fn human_uptime(secs: u64) -> String {
     } else {
         format!("{secs} 秒")
     }
+}
+
+/// 后台「发布时间」输入框用的 `YYYY-MM-DDTHH:MM`（按站点默认时区，+8）。
+pub fn fmt_local_input(ts: i64) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    local(ts, crate::i18n::Lang::Zh).format("%Y-%m-%dT%H:%M").to_string()
+}
+
+/// 解析后台提交的 `YYYY-MM-DDTHH:MM`，按 +8 时区换算成时间戳。
+/// 也接受浏览器秒级选择时给的 `YYYY-MM-DDTHH:MM:SS` 与纯日期。
+pub fn parse_local_input(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let naive = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M"))
+        .ok()
+        .or_else(|| {
+            chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+        })?;
+    offset(crate::i18n::Lang::Zh)
+        .from_local_datetime(&naive)
+        .single()
+        .map(|dt| dt.timestamp())
 }

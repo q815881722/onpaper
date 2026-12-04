@@ -44,7 +44,9 @@ fn to_card(post: &Post, data: &SiteData, lang: crate::i18n::Lang) -> PostCard {
         date_text: util::fmt_date(post.sort_ts(), lang),
         date_iso: util::fmt_iso(post.sort_ts()),
         date_short: util::fmt_short(post.sort_ts()),
-        minutes: markdown::reading_minutes(&markdown::plain_text(&post.content)),
+        // 阅读时长用建索引时算好的：归档页以前每张卡片都把全文 Markdown
+        // 重新剥一遍纯文本，一页 50 张就是 50 次全量解析。
+        minutes: data.metrics_of(&post.id).minutes,
         tags: tag_refs(data, &post.tags),
         views: post.views,
     }
@@ -140,6 +142,12 @@ fn index_spec<'a>(
         let end = (start + per).min(total);
         let cards: Vec<PostCard> = data.posts[start..end].iter().map(|p| to_card(p, data, lang)).collect();
         let pager = build_pager(page, total_pages, total);
+        // 首页 canonical：分页页各自 canonical 到自己，避免第 2 页被判成重复内容
+        let canonical = if page == 1 {
+            absolute_url(st, "/")
+        } else {
+            absolute_url(st, &format!("/page/{page}"))
+        };
         let html = render::render(
             st,
             lang,
@@ -152,6 +160,7 @@ fn index_spec<'a>(
                 tag_count => data.tags.len(),
                 updated => util::fmt_date(last_modified(data), lang),
                 nav => "home",
+                canonical => canonical,
             },
         )?;
         Ok((html, last_modified(data), "public, max-age=60, stale-while-revalidate=600"))
@@ -201,7 +210,8 @@ fn post_spec<'a>(
     let build = move || {
         let (html, toc) = markdown::render(&post.content);
         let html = media::enhance(&html, &st.media);
-        let plain = markdown::plain_text(&post.content);
+        // 字数/阅读分钟在建索引时就算好了，这里不再把全文重剥一遍纯文本。
+        let metrics = data.metrics_of(&post.id);
         let position = data.posts.iter().position(|p| p.id == post.id);
         let (prev, next) = match position {
             Some(idx) => (
@@ -214,6 +224,28 @@ fn post_spec<'a>(
             ),
             None => (None, None),
         };
+        // SEO：canonical / og:url / og:image / JSON-LD。
+        // 没有这些，文章分享到微信、Twitter 就是无图卡片，搜索结果也拿不到富摘要。
+        let path = format!("/post/{}", post.slug);
+        let canonical = absolute_url(st, &path);
+        let og_image = media::first_image(&html)
+            .map(|src| absolute_url(st, &src))
+            .filter(|url| !url.is_empty());
+        let published_iso = util::fmt_rfc3339(post.sort_ts());
+        let jsonld = serde_json::json!({
+            "@context": "https://schema.org",
+            "@type": "BlogPosting",
+            "headline": post.title,
+            "description": post.excerpt,
+            "datePublished": published_iso,
+            "dateModified": util::fmt_rfc3339(post.updated_at.max(post.sort_ts())),
+            "author": { "@type": "Person", "name": data.settings.author },
+            "publisher": { "@type": "Organization", "name": data.settings.title },
+            "image": og_image.clone().into_iter().collect::<Vec<_>>(),
+            "mainEntityOfPage": { "@type": "WebPage", "@id": canonical },
+            "url": canonical,
+        })
+        .to_string();
         let view = PostPage {
             id: post.id.clone(),
             slug: post.slug.clone(),
@@ -222,8 +254,8 @@ fn post_spec<'a>(
             toc,
             date_text: util::fmt_date(post.sort_ts(), lang),
             date_iso: util::fmt_iso(post.sort_ts()),
-            minutes: markdown::reading_minutes(&plain),
-            characters: markdown::char_count(&plain),
+            minutes: metrics.minutes,
+            characters: metrics.chars,
             views: post.views + st.views.of(&post.id),
             tags: tag_refs(data, &post.tags),
             prev,
@@ -238,6 +270,10 @@ fn post_spec<'a>(
                 post => view,
                 nav => "home",
                 description => post.excerpt.clone(),
+                canonical => canonical,
+                og_image => og_image,
+                published_iso => published_iso,
+                jsonld => jsonld,
             },
         )?;
         Ok((html, post.updated_at, "public, max-age=60, stale-while-revalidate=600"))
@@ -245,14 +281,52 @@ fn post_spec<'a>(
     (key, build)
 }
 
+/// 把站内路径拼成对外绝对地址。后台没配「站点地址」时保持相对路径，
+/// 绝不回落到监听地址（那等于把服务器 IP/端口写进分享卡片）。
+fn absolute_url(st: &AppState, path: &str) -> String {
+    if path.starts_with("http://") || path.starts_with("https://") {
+        return clean_url(path);
+    }
+    let base = st.base_url();
+    if base.is_empty() {
+        return clean_url(path);
+    }
+    clean_url(&format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/')))
+}
+
+/// canonical / og:url 直接进 HTML 属性，模板里用 `|safe` 才不会被转义成
+/// `&#x2f;`。为了能安全地跳过转义，这里把带引号、尖括号、& 的地址直接丢掉：
+/// 宁可少一个 canonical，也不能给属性注入开一条缝。
+fn clean_url(url: &str) -> String {
+    if url.chars().any(|c| matches!(c, '"' | '\'' | '<' | '>' | '&')) {
+        String::new()
+    } else {
+        url.to_string()
+    }
+}
+
+/// 静态页（关于页等）的 canonical：同一个地址按语言区分，避免重复内容。
+fn page_url(st: &AppState, post: &Post, lang: crate::i18n::Lang) -> String {
+    let path = format!("/p/{}", post.slug);
+    let url = absolute_url(st, &path);
+    if lang == crate::i18n::Lang::Zh {
+        url
+    } else {
+        format!("{url}?lang={}", lang.code())
+    }
+}
+
 pub async fn post_detail(State(st): State<AppState>, headers: HeaderMap, Path(slug): Path<String>) -> Response {
     let data = st.data.load();
     let lang = crate::i18n::from_headers(&headers, &data.settings.language);
     // 借用索引里的那篇，不复制。Post 带着全文正文，clone 一次就是几 MB 的拷贝；
     // data 是 Arc，活到函数结束，引用完全够用。
-    let post = match data.by_slug.get(&slug) {
-        Some(p) if p.is_published() && !p.is_page() => p,
-        _ => return not_found(&st, &headers, lang),
+    //
+    // 只认 `posts` 区：索引重建时就按「当前时间」分好了区，草稿与待发稿
+    // 根本不在 `posts` 里，所以不必每请求再取一次时间来比 `published_at`。
+    let post = match data.live_post_by_slug(&slug) {
+        Some(p) => p,
+        None => return not_found(&st, &headers, lang),
     };
     st.views.bump(&post.id);
     let (key, build) = post_spec(&st, &data, post, lang);
@@ -270,8 +344,8 @@ pub async fn post_detail(State(st): State<AppState>, headers: HeaderMap, Path(sl
 /// 让扫描器无法区分「没有这篇」和「有但没人看」。现在统一 404。
 pub async fn views_json(State(st): State<AppState>, Path(id): Path<String>) -> Response {
     let data = st.data.load();
-    let n = match data.by_id.get(&id) {
-        Some(post) if post.is_published() && !post.is_page() => post.views + st.views.of(&post.id),
+    let n = match data.live_post_by_id(&id) {
+        Some(post) => post.views + st.views.of(&post.id),
         _ => {
             let mut res = Response::new(Body::from("{\"error\":\"not found\"}"));
             *res.status_mut() = StatusCode::NOT_FOUND;
@@ -565,7 +639,7 @@ fn static_spec<'a>(
     let build = move || {
         let (html, toc) = markdown::render(&post.content);
         let html = media::enhance(&html, &st.media);
-        let plain = markdown::plain_text(&post.content);
+        let metrics = data.metrics_of(&post.id);
         let view = PostPage {
             id: post.id.clone(),
             slug: post.slug.clone(),
@@ -574,8 +648,8 @@ fn static_spec<'a>(
             toc,
             date_text: util::fmt_date(post.sort_ts(), lang),
             date_iso: util::fmt_iso(post.sort_ts()),
-            minutes: markdown::reading_minutes(&plain),
-            characters: markdown::char_count(&plain),
+            minutes: metrics.minutes,
+            characters: metrics.chars,
             views: 0,
             tags: tag_refs(data, &post.tags),
             prev: None,
@@ -585,7 +659,12 @@ fn static_spec<'a>(
             st,
             lang,
             "page.html",
-            context! { site => &data.settings, post => view, nav => "about" },
+            context! {
+                site => &data.settings,
+                post => view,
+                nav => "about",
+                canonical => page_url(st, post, lang),
+            },
         )?;
         Ok((html, post.updated_at, "public, max-age=300, stale-while-revalidate=3600"))
     };
@@ -595,9 +674,9 @@ fn static_spec<'a>(
 pub async fn page_detail(State(st): State<AppState>, headers: HeaderMap, Path(slug): Path<String>) -> Response {
     let data = st.data.load();
     let lang = crate::i18n::from_headers(&headers, &data.settings.language);
-    let post = match data.by_slug.get(&slug) {
-        Some(p) if p.is_published() && p.is_page() => p,
-        _ => return not_found(&st, &headers, lang),
+    let post = match data.live_page_by_slug(&slug) {
+        Some(p) => p,
+        None => return not_found(&st, &headers, lang),
     };
     let (key, build) = static_spec(&st, &data, post, lang);
     render::cached(&st, &key, &headers, build)
