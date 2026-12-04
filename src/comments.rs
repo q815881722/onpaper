@@ -31,6 +31,21 @@ fn submit_limiter() -> &'static RateLimiter {
     SUBMIT_LIMIT.get_or_init(|| RateLimiter::new(5, Duration::from_secs(600)))
 }
 
+/// 评论列表限流：每 IP 每分钟 120 次，分片与全站额度独立。
+/// 索引化之后单次成本已经很低，这一层只是拦住「拿同一篇文章狂刷」的读放大。
+static LIST_LIMIT: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
+
+fn list_limiter() -> &'static RateLimiter {
+    LIST_LIMIT.get_or_init(|| {
+        // 与全站额度同一套运维方式：ONPAPER_RATE_COMMENTS，默认 120 次/分钟。
+        let limit = std::env::var("ONPAPER_RATE_COMMENTS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(120);
+        RateLimiter::new(limit, Duration::from_secs(60))
+    })
+}
+
 fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
     let mut res = (status, Json(value)).into_response();
     res.headers_mut()
@@ -90,6 +105,7 @@ pub struct PublicComment {
 /// 前台读取：只返回已审核评论，按时间正序。
 pub async fn list(
     State(st): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Path(post_id): Path<String>,
 ) -> Response {
@@ -101,14 +117,17 @@ pub async fn list(
             return json_response(StatusCode::NOT_FOUND, json!({"error": "not found"}));
         }
     }
+    // 列表自带一档只读额度。全站 shield 现在只豁免提交，这里再收一道，
+    // 免得一篇文章被脚本按秒刷。
+    let ip = ip_of(&headers, addr.ip(), &st);
+    if let Err(secs) = list_limiter().check(guard::bucket_of(ip.parse().unwrap_or(std::net::IpAddr::from([0, 0, 0, 0])))) {
+        return json_response(StatusCode::TOO_MANY_REQUESTS, json!({"error": "rate", "retry_after": secs}));
+    }
     if !st.data.load().settings.comments_enabled {
         return json_response(StatusCode::OK, json!({"enabled": false, "comments": []}));
     }
-    let mut comments = match st.store.all_comments() {
-        Ok(all) => all
-            .into_iter()
-            .filter(|c| c.post_id == post_id && c.is_approved())
-            .collect::<Vec<_>>(),
+    let mut comments = match st.store.comments_for_post(&post_id) {
+        Ok(all) => all.into_iter().filter(|c| c.is_approved()).collect::<Vec<_>>(),
         Err(err) => {
             tracing::error!("读取评论失败: {err:#}");
             return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "internal"}));

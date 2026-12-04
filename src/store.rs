@@ -12,15 +12,35 @@ const SLUGS: TableDefinition<&str, &str> = TableDefinition::new("slugs");
 const USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
 const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
-/// 评论按 id 存，值里带 post_id；查询时扫表按 post_id 过滤。
-/// 评论量级远小于文章，且只走前台异步接口与后台，不进命中路径。
+/// 评论按 id 存，值里带 post_id。
 const COMMENTS: TableDefinition<&str, &[u8]> = TableDefinition::new("comments");
+/// 评论的 post_id 二级索引：key = `{post_id}\u{1f}{created_at:020}\u{1f}{id}`，值 = created_at。
+///
+/// 没有它的时候，前台 `/api/comments/{post_id}` 每次请求都要把整张评论表
+/// 反序列化一遍再按 post_id 过滤：评论攒到几千条，一个合法 post_id 反复刷
+/// 就能把 2 核机器打死（P1 读放大）。有了前缀索引，读一篇文章的评论只碰
+/// 这篇文章的那几行，且天然按时间升序。
+const COMMENT_INDEX: TableDefinition<&str, u64> = TableDefinition::new("comment_index");
+/// 索引回填标记：老库只有 COMMENTS 主表。
+const META_COMMENT_INDEX: &str = "comment_index_v1";
 /// 友链按 id 存。
 const LINKS: TableDefinition<&str, &[u8]> = TableDefinition::new("links");
 /// 文章置顶标记：与 Post 分开存，老备份/导入包不会因缺字段而解析失败。
 const PINNED: TableDefinition<&str, u64> = TableDefinition::new("pinned");
 
 /// redb 封装：写入走这里，读取几乎全在内存索引里完成。
+/// 评论索引键。分隔符用 0x1f（不可能出现在 UUID 里），时间戳补零到 20 位，
+/// 这样字符串序就是时间序，前缀范围扫描出来天然按时间升序。
+fn comment_index_key(post_id: &str, created_at: i64, id: &str) -> String {
+    format!("{post_id}\u{1f}{:020}\u{1f}{id}", created_at.max(0))
+}
+
+/// 前缀范围的起点。上界不靠猜字符（0x1f 比数字还小，`p1` 的区间会把
+/// `p10` 也框进来），改成扫到前缀不匹配就停。
+fn comment_index_prefix(post_id: &str) -> String {
+    format!("{post_id}\u{1f}")
+}
+
 pub struct Store {
     db: Database,
     pub dir: PathBuf,
@@ -41,10 +61,38 @@ impl Store {
             txn.open_table(SESSIONS)?;
             txn.open_table(META)?;
             txn.open_table(COMMENTS)?;
+            txn.open_table(COMMENT_INDEX)?;
             txn.open_table(LINKS)?;
             txn.open_table(PINNED)?;
         }
         txn.commit()?;
+
+        // 一次性回填评论二级索引。老库只有主表，升级后第一次启动补一遍；
+        // 之后靠 META 标记跳过，不会每次都扫。
+        let txn = db.begin_write()?;
+        let backfilled = {
+            let mut meta = txn.open_table(META)?;
+            let need = meta.get(META_COMMENT_INDEX)?.is_none();
+            let mut n = 0usize;
+            if need {
+                let mut index = txn.open_table(COMMENT_INDEX)?;
+                let comments = txn.open_table(COMMENTS)?;
+                for item in comments.iter()? {
+                    let (_, value) = item?;
+                    if let Ok(c) = serde_json::from_slice::<Comment>(value.value()) {
+                        let key = comment_index_key(&c.post_id, c.created_at, &c.id);
+                        index.insert(key.as_str(), c.created_at.max(0) as u64)?;
+                        n += 1;
+                    }
+                }
+                meta.insert(META_COMMENT_INDEX, b"1".as_slice())?;
+            }
+            n
+        };
+        txn.commit()?;
+        if backfilled > 0 {
+            tracing::info!("评论索引已回填 {backfilled} 条");
+        }
 
         Ok(Arc::new(Self { db, dir: dir.clone() }))
     }
@@ -420,10 +468,13 @@ impl Store {
 
     pub fn put_comment(&self, comment: &Comment) -> Result<()> {
         let bytes = serde_json::to_vec(comment)?;
+        let key = comment_index_key(&comment.post_id, comment.created_at, &comment.id);
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(COMMENTS)?;
             table.insert(comment.id.as_str(), bytes.as_slice())?;
+            let mut index = txn.open_table(COMMENT_INDEX)?;
+            index.insert(key.as_str(), comment.created_at.max(0) as u64)?;
         }
         txn.commit()?;
         Ok(())
@@ -449,11 +500,45 @@ impl Store {
         Ok(out)
     }
 
+    /// 一篇文章的评论，按时间升序。走 post_id 前缀索引，只反序列化这篇文章的几行；
+    /// 命中路径（每篇文章页都会拉一次）不再是「全表扫 + 全量反序列化」。
+    pub fn comments_for_post(&self, post_id: &str) -> Result<Vec<Comment>> {
+        let start = comment_index_prefix(post_id);
+        let txn = self.db.begin_read()?;
+        let index = txn.open_table(COMMENT_INDEX)?;
+        let comments = txn.open_table(COMMENTS)?;
+        let mut out = Vec::new();
+        for item in index.range(start.as_str()..)? {
+            let (key, _) = item?;
+            let full = key.value();
+            if !full.starts_with(start.as_str()) {
+                break;
+            }
+            let id = match full.rsplit('\u{1f}').next() {
+                Some(id) if !id.is_empty() => id,
+                _ => continue,
+            };
+            if let Some(raw) = comments.get(id)? {
+                if let Ok(c) = serde_json::from_slice::<Comment>(raw.value()) {
+                    out.push(c);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn delete_comment(&self, id: &str) -> Result<bool> {
         let txn = self.db.begin_write()?;
         let removed = {
             let mut table = txn.open_table(COMMENTS)?;
+            // 先读出来拿到 post_id/created_at，才能把索引里的那一行也删掉，
+            // 否则索引会一直指着一个不存在的评论。
+            let existing = table.get(id)?.map(|g| serde_json::from_slice::<Comment>(g.value()).ok());
             let existed = table.remove(id)?.is_some();
+            if let Some(Some(c)) = existing {
+                let mut index = txn.open_table(COMMENT_INDEX)?;
+                index.remove(comment_index_key(&c.post_id, c.created_at, &c.id).as_str())?;
+            }
             existed
         };
         txn.commit()?;
@@ -925,6 +1010,94 @@ mod tests {
 
         assert_eq!(store.slug_owner("after").unwrap().as_deref(), Some("id-before"));
         assert!(store.slug_owner("before").unwrap().is_none(), "旧映射没清掉");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 评论按 post_id 建了二级索引：读一篇文章的评论只能碰这篇文章的行，
+    /// 且顺序天然按时间升序；删除要同时清索引，前缀不能串到 p10 去。
+    #[test]
+    fn comments_are_indexed_per_post() {
+        let (store, dir) = temp_store("comments-index");
+        let mk = |id: &str, post: &str, ts: i64| crate::model::Comment {
+            id: id.to_string(),
+            post_id: post.to_string(),
+            author: "游客".to_string(),
+            website: String::new(),
+            content: format!("{id} 的评论"),
+            created_at: ts,
+            status: "approved".to_string(),
+            ip_masked: String::new(),
+        };
+        store.put_comment(&mk("c1", "p1", 300)).unwrap();
+        store.put_comment(&mk("c2", "p1", 100)).unwrap();
+        store.put_comment(&mk("c3", "p2", 200)).unwrap();
+        // p1 是 p10 的字符串前缀，靠 0x1f 分隔符区分，不能串台
+        store.put_comment(&mk("c4", "p10", 400)).unwrap();
+
+        let p1: Vec<String> = store
+            .comments_for_post("p1")
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(p1, vec!["c2".to_string(), "c1".to_string()], "应按时间升序且只含本篇");
+        assert_eq!(store.comments_for_post("p10").unwrap().len(), 1);
+        assert_eq!(store.comments_for_post("p2").unwrap().len(), 1);
+
+        assert!(store.delete_comment("c1").unwrap());
+        assert_eq!(store.comments_for_post("p1").unwrap().len(), 1);
+        // 主表和索引都不能残留
+        assert!(store.get_comment("c1").unwrap().is_none());
+        assert!(store.all_comments().unwrap().len() == 3);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 升级路径：老库只有 COMMENTS 主表，第一次用新版本启动要自动回填索引，
+    /// 否则站上已经存在的评论会凭空消失（列表读不到）。
+    #[test]
+    fn comment_index_backfills_an_old_database() {
+        let dir = std::env::temp_dir().join(format!(
+            "onpaper-test-comments-backfill-{}-{}",
+            std::process::id(),
+            crate::util::now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let comment = crate::model::Comment {
+            id: "c1".to_string(),
+            post_id: "p1".to_string(),
+            author: "游客".to_string(),
+            website: String::new(),
+            content: "老库里的评论".to_string(),
+            created_at: 100,
+            status: "approved".to_string(),
+            ip_masked: String::new(),
+        };
+        {
+            let store = Store::open(&dir).expect("打开临时数据库失败");
+            // 手工退回「老格式」：主表有数据、索引为空、没有回填标记
+            let bytes = serde_json::to_vec(&comment).unwrap();
+            let txn = store.db.begin_write().unwrap();
+            {
+                let mut comments = txn.open_table(COMMENTS).unwrap();
+                comments.insert("c1", bytes.as_slice()).unwrap();
+                let mut index = txn.open_table(COMMENT_INDEX).unwrap();
+                index.remove(comment_index_key("p1", 100, "c1").as_str()).unwrap();
+                let mut meta = txn.open_table(META).unwrap();
+                meta.remove(META_COMMENT_INDEX).unwrap();
+            }
+            txn.commit().unwrap();
+            assert!(store.comments_for_post("p1").unwrap().is_empty(), "还没回填不该查到");
+            drop(store);
+        }
+        // 再次打开：Store::open 应该把索引补齐
+        let store = Store::open(&dir).expect("重新打开数据库失败");
+        let got = store.comments_for_post("p1").unwrap();
+        assert_eq!(got.len(), 1, "老评论没有回填进索引");
+        assert_eq!(got[0].id, "c1");
 
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

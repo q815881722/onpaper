@@ -117,10 +117,17 @@ fn mono_ms() -> u64 {
 }
 
 thread_local! {
-    /// 最近的来源键 → 计数器。同一个 IP 的连续请求不必再走分片锁。
-    static RECENT: std::cell::RefCell<Vec<(u64, Arc<Bucket>)>> =
+    /// 最近的「(限速器编号, 来源键)」→ 计数器。同一个 IP 的连续请求不必再走分片锁。
+    ///
+    /// 键里必须带限速器编号：以前只按来源键缓存，全站动态、静态资源、登录、评论
+    /// 这些**不同的**限速器会互相命中同一条缓存，于是共用同一个计数桶——静态资源
+    /// 的请求吃掉动态额度、评论列表的请求顶掉登录额度，600/min 实际只有两三百。
+    static RECENT: std::cell::RefCell<Vec<((u64, u64), Arc<Bucket>)>> =
         std::cell::RefCell::new(Vec::with_capacity(8));
 }
+
+/// 给每个限速器发一个进程内唯一编号，用来把线程本地缓存按实例隔开。
+static LIMITER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 分片计数限速器。
 ///
@@ -131,6 +138,8 @@ pub struct RateLimiter {
     limit: u32,
     window_ms: u64,
     ticks: AtomicU64,
+    /// 线程本地缓存的身份标签，见 `RECENT` 的注释
+    id: u64,
 }
 
 impl RateLimiter {
@@ -140,6 +149,7 @@ impl RateLimiter {
             limit,
             window_ms: window.as_millis().max(1) as u64,
             ticks: AtomicU64::new(0),
+            id: LIMITER_SEQ.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -153,7 +163,10 @@ impl RateLimiter {
     fn bucket_for(&self, key: u64) -> Arc<Bucket> {
         RECENT.with(|cell| {
             let mut recent = cell.borrow_mut();
-            if let Some((_, bucket)) = recent.iter().find(|(k, _)| *k == key) {
+            // 缓存键是 (本限速器编号, 来源键)：不同限速器即使算到同一个来源，
+            // 也必须各记各的账。
+            let tag = (self.id, key);
+            if let Some((_, bucket)) = recent.iter().find(|(k, _)| *k == tag) {
                 return bucket.clone();
             }
             let bucket = {
@@ -173,7 +186,7 @@ impl RateLimiter {
             if recent.len() >= 8 {
                 recent.remove(0);
             }
-            recent.push((key, bucket.clone()));
+            recent.push((tag, bucket.clone()));
             bucket
         })
     }
@@ -502,11 +515,14 @@ fn too_many(retry_after: u64, lang: crate::i18n::Lang) -> Response {
 /// 不占动态额度的路径：监控健康检查，以及文章页附带的浏览量回填。
 /// 抽成函数是为了能单测这条规则，免得以后改中间件时又被并回额度里。
 #[inline]
-fn rate_exempt(path: &str) -> bool {
+fn rate_exempt(method: &axum::http::Method, path: &str) -> bool {
     path == "/healthz"
         || path.starts_with("/views/")
-        // 评论接口自带独立限流（10 分钟 5 条），全站动态额度不要再切一刀
-        || path.starts_with("/api/comments")
+        // 评论「提交」自带独立限流（10 分钟 5 条），不必再吃全站额度。
+        // 但「列表」是纯读接口，按路径前缀整段豁免就等于给它开了免限速通道：
+        // 只要拿一个合法 post_id 狂刷，就能把 worker 打满（P1 读放大 DoS）。
+        // 所以这里只豁免 POST。
+        || (path.starts_with("/api/comments") && *method == axum::http::Method::POST)
 }
 
 /// 全站限速中间件。静态资源单独一档，命中缓存后成本极低，不该跟动态页共用额度。
@@ -518,12 +534,13 @@ pub async fn shield_middleware(State(st): State<AppState>, req: Request, next: N
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
     let ip = real_ip(req.headers(), peer, st.cfg.trust_proxy, st.cfg.trusted_hops);
     let key = bucket_of(ip);
+    let exempt = rate_exempt(req.method(), req.uri().path());
     let path = req.uri().path();
     // 健康检查给监控用，不能被限速挡住。
     // /views/{id} 是每篇文章附带的第二个请求：只读一个计数、不落盘、
     // 响应十几字节，跟页面共用额度等于把可浏览篇数直接砍半（600/min
     // 本来能看 600 篇，现在只能看 300 篇）。它是幂等只读，豁免是安全的。
-    if rate_exempt(path) {
+    if exempt {
         return next.run(req).await;
     }
     let limiter = if path.starts_with("/assets/") || path.starts_with("/uploads/") {
@@ -608,13 +625,38 @@ mod tests {
     /// 文章页每打开一次会额外问一次 /views/{id}，把它算进 600/min
     /// 等于把访客能看的篇数砍半。豁免规则要精确，不能误伤正常页面。
     #[test]
-    fn only_healthz_and_views_bypass_the_rate_limit() {
-        assert!(rate_exempt("/healthz"));
-        assert!(rate_exempt("/views/post-01"));
-        assert!(rate_exempt("/views/"));
-        assert!(!rate_exempt("/post/media-in-post"));
-        assert!(!rate_exempt("/search?q=rust"));
-        assert!(!rate_exempt("/admin/views"));
-        assert!(!rate_exempt("/healthz-extra"));
+    fn only_healthz_views_and_comment_submit_bypass_the_rate_limit() {
+        use axum::http::Method;
+        assert!(rate_exempt(&Method::GET, "/healthz"));
+        assert!(rate_exempt(&Method::GET, "/views/post-01"));
+        assert!(rate_exempt(&Method::GET, "/views/"));
+        // 提交评论自带独立限流，可以豁免
+        assert!(rate_exempt(&Method::POST, "/api/comments"));
+        // 但读列表是纯读接口，必须吃全站额度，否则就是免限速的读放大器
+        assert!(!rate_exempt(&Method::GET, "/api/comments/019f0876-3e66-779a-b02c-db82da029451-2"));
+        assert!(!rate_exempt(&Method::GET, "/api/comments"));
+        assert!(!rate_exempt(&Method::GET, "/post/media-in-post"));
+        assert!(!rate_exempt(&Method::GET, "/search?q=rust"));
+        assert!(!rate_exempt(&Method::GET, "/admin/views"));
+        assert!(!rate_exempt(&Method::GET, "/healthz-extra"));
+    }
+
+    /// 两个限速器算到同一个来源键时必须各记各的账。
+    /// 以前线程本地缓存只按来源键命中，全站动态、静态资源、登录、评论
+    /// 会共用同一个计数桶——静态请求吃掉动态额度，600/min 实际两三百就打满。
+    #[test]
+    fn separate_limiters_keep_separate_counters() {
+        let a = RateLimiter::new(2, Duration::from_secs(60));
+        let b = RateLimiter::new(2, Duration::from_secs(60));
+        let key = 0xDEAD_BEEF_u64;
+        assert!(a.check(key).is_ok());
+        assert!(a.check(key).is_ok());
+        assert!(a.check(key).is_err(), "a 的第 3 次应被拦");
+        // b 从一个干净的计数开始，不受 a 影响
+        assert!(b.check(key).is_ok(), "b 的第一笔被 a 的计数拖累");
+        assert!(b.check(key).is_ok());
+        assert!(b.check(key).is_err(), "b 的第 3 次应被拦");
+        // 换了来源键，a 仍然有自己的额度
+        assert!(a.check(key + 1).is_ok());
     }
 }

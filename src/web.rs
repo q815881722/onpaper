@@ -232,20 +232,40 @@ fn post_spec<'a>(
             .map(|src| absolute_url(st, &src))
             .filter(|url| !url.is_empty());
         let published_iso = util::fmt_rfc3339(post.sort_ts());
-        let jsonld = serde_json::json!({
+        // 结构化数据要按 Google 富摘要的要求拼，之前那版虽然语法上是合法 JSON，
+        // 但三处会被判无效：① image 为空数组（Article 必须有图）；
+        // ② 缺 publisher.logo（Article 必填）；③ headline 超过 110 字被截断。
+        let headline: String = post.title.chars().take(110).collect();
+        let mut node = serde_json::json!({
             "@context": "https://schema.org",
             "@type": "BlogPosting",
-            "headline": post.title,
+            "headline": headline,
             "description": post.excerpt,
             "datePublished": published_iso,
             "dateModified": util::fmt_rfc3339(post.updated_at.max(post.sort_ts())),
             "author": { "@type": "Person", "name": data.settings.author },
             "publisher": { "@type": "Organization", "name": data.settings.title },
-            "image": og_image.clone().into_iter().collect::<Vec<_>>(),
             "mainEntityOfPage": { "@type": "WebPage", "@id": canonical },
             "url": canonical,
-        })
-        .to_string();
+        });
+        // image 只在真有图时出现。空数组不是「没有图」，是「无效数据」。
+        if let Some(img) = &og_image {
+            node["image"] = serde_json::json!([img]);
+        }
+        // 站点图标作 publisher.logo（绝对地址才算数，相对地址会被判无效）。
+        let logo = absolute_url(st, "/assets/icon-512.png");
+        if logo.starts_with("http") {
+            node["publisher"]["logo"] = serde_json::json!({
+                "@type": "ImageObject",
+                "url": logo,
+                "width": 512,
+                "height": 512,
+            });
+        }
+        // serde_json 不转义 `<` `>` `&`，而标题/摘要原样来自后台与导入（og:title
+        // 是别人站点的原文）。一个 `</script>` 就能提前闭合脚本块——输出前统一转成
+        // JSON 的 \u003c 形式，既保持语义又不可能破坏标签边界。
+        let jsonld = script_json(&node);
         let view = PostPage {
             id: post.id.clone(),
             slug: post.slug.clone(),
@@ -303,6 +323,26 @@ fn clean_url(url: &str) -> String {
     } else {
         url.to_string()
     }
+}
+
+/// 把 serde_json 的输出变成「放进 `<script>` 里绝对安全」的形式。
+///
+/// serde_json 只转义会破坏 JSON 自身的字符，`<` `>` `&` 原样输出——而
+/// `</script>` 在 HTML 解析器眼里就是脚本结束，标题里带一个就能提前闭合
+/// 标签、把后面的 JSON 当页面内容渲染。转成 `\u003c` 这类等价写法，
+/// 解析器读到的字符串完全一致，但字节流里再不会出现 `<`。
+fn script_json(value: &serde_json::Value) -> String {
+    let raw = value.to_string();
+    let mut out = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// 静态页（关于页等）的 canonical：同一个地址按语言区分，避免重复内容。
@@ -1428,6 +1468,27 @@ mod tests {
         assert!(!text.contains("报告"), "头部里不该出现原始 UTF-8: {text}");
 
         assert_eq!(content_disposition("image/svg+xml", "a.svg"), "attachment; filename=\"a.svg\"");
+    }
+
+    #[test]
+    /// 结构化数据必须能原样塞进 `<script>`：只要有一个 `<` 出现在字节流里，
+    /// HTML 解析器就可能提前闭合脚本块。标题/摘要来自后台和导入，完全不可信。
+    #[test]
+    fn jsonld_cannot_break_out_of_the_script_tag() {
+        let node = serde_json::json!({
+            "@context": "https://schema.org",
+            "@type": "BlogPosting",
+            "headline": "</script><script>alert(1)</script>",
+            "description": "a & b > c",
+        });
+        let out = super::script_json(&node);
+        assert!(!out.contains('<'), "输出里不该出现 <: {out}");
+        assert!(!out.contains('>'), "输出里不该出现 >: {out}");
+        assert!(!out.contains('&'), "输出里不该出现 &: {out}");
+        // 转义只影响字节流，解析回来的字符串必须一模一样
+        let back: serde_json::Value = serde_json::from_str(&out).expect("必须仍是合法 JSON");
+        assert_eq!(back["headline"], node["headline"]);
+        assert_eq!(back["description"], node["description"]);
     }
 
     #[test]
