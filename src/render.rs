@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
+use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
@@ -26,6 +27,70 @@ pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; 
      connect-src 'self'; object-src 'none'; frame-src 'none'; \
      worker-src 'none'; manifest-src 'self'; base-uri 'none'; \
      form-action 'self'; frame-ancestors 'self'";
+
+/// 实际写进响应头的 CSP。默认等于上面的常量；站长配置外部统计脚本时，
+/// 只放行脚本自身域名（script-src + connect-src），不放行内联脚本。
+/// 只在启动与缓存重建时更新，不在请求热路径上读锁。
+static CSP_VALUE: OnceLock<ArcSwap<String>> = OnceLock::new();
+
+fn csp_cell() -> &'static ArcSwap<String> {
+    CSP_VALUE.get_or_init(|| ArcSwap::from_pointee(CSP.to_string()))
+}
+
+/// 从一段 `<script>` 代码里取出所有 http(s) 源，用于放行 CSP。
+///
+/// 只认 `src` / `data-api` 两个属性：Umami 的脚本就是靠这两个地址加载和上报。
+/// 返回 `scheme://host[:port]`，不带路径，避免把 token 之类的查询参数写进响应头。
+pub fn tracking_origins(code: &str) -> Vec<String> {
+    let lower = code.to_ascii_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    for key in ["src=\"", "src='", "data-api=\"", "data-api='"] {
+        let mut from = 0usize;
+        while from < lower.len() {
+            let Some(rel) = lower[from..].find(key) else { break };
+            let start = from + rel + key.len();
+            let quote = if key.as_bytes()[key.len() - 1] == b'\'' { '\'' } else { '"' };
+            let Some(rel_end) = code[start..].find(quote) else { break };
+            let end = start + rel_end;
+            if let Some(origin) = http_origin(&code[start..end]) {
+                if !out.contains(&origin) {
+                    out.push(origin);
+                }
+            }
+            from = end + 1;
+        }
+    }
+    out
+}
+
+fn http_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#']).next()?;
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    if !host.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']')
+    }) {
+        return None;
+    }
+    Some(format!("{scheme}://{host}"))
+}
+
+/// 根据当前跟踪代码重建 CSP。只做两次字符串替换，调用点在冷路径。
+pub fn set_tracking_csp(code: &str) {
+    let extra = tracking_origins(code)
+        .iter()
+        .map(|o| format!(" {o}"))
+        .collect::<String>();
+    let value = CSP
+        .replace("script-src 'self';", &format!("script-src 'self'{extra};"))
+        .replace("connect-src 'self';", &format!("connect-src 'self'{extra};"));
+    csp_cell().store(Arc::new(value));
+}
 
 /// 是否给 Cookie 加 Secure / 响应加 HSTS。启动时定一次，之后只读。
 static SECURE: AtomicBool = AtomicBool::new(false);
@@ -88,10 +153,11 @@ fn bake_security_headers(h: &mut HeaderMap, doc: bool) {
         HeaderName::from_static("x-dns-prefetch-control"),
         HeaderValue::from_static("off"),
     );
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CSP),
-    );
+    // CSP 在缓存页构造时烘进来。跟踪代码变更会触发缓存重建，
+    // 所以这里读到的永远是和页面正文同一代际的 CSP。
+    if let Ok(value) = HeaderValue::from_str(&csp_cell().load_full()) {
+        h.insert(header::CONTENT_SECURITY_POLICY, value);
+    }
     if secure() {
         h.insert(
             header::STRICT_TRANSPORT_SECURITY,
@@ -1173,6 +1239,21 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::ACCEPT_ENCODING, HeaderValue::from_str(value).unwrap());
         h
+    }
+
+    #[test]
+    fn tracking_origins_are_extracted_and_deduplicated() {
+        let code = r#"<script defer src="https://umami.520613.xyz/script.js" data-website-id="e5ae59b9-bfc1-4933-9abe-839c1e7d72fb" data-api="https://umami.520613.xyz/api/send"></script>"#;
+        let origins = super::tracking_origins(code);
+        assert_eq!(origins, vec!["https://umami.520613.xyz".to_string()]);
+    }
+
+    #[test]
+    fn tracking_origins_reject_inline_code_and_javascript_urls() {
+        assert!(super::tracking_origins("<script>alert(1)</script>").is_empty());
+        assert!(super::tracking_origins(r#"<script src="javascript:alert(1)"></script>"#).is_empty());
+        assert!(super::tracking_origins(r#"<script src="https://evil.com/a?token=secret"></script>"#)
+            == vec!["https://evil.com".to_string()]);
     }
 
     /// 导入文章的图在第三方图床上，CSP 必须放行外链图片；

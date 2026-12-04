@@ -31,6 +31,11 @@
       <label class="field"><span>{{ t('admin.field.per_page') }}</span><input type="number" name="per_page" value="{{ site.per_page }}" min="1" max="50"></label>
       <label class="field"><span>{{ t('admin.field.hero_kicker') }}</span><input type="text" name="hero_kicker" value="{{ site.hero_kicker }}"></label>
       <label class="field"><span>{{ t('admin.field.hero_title') }}</span><input type="text" name="hero_title" value="{{ site.hero_title }}"></label>
+      <label class="field">
+        <span>{{ t('admin.field.announcement') }}</span>
+        <textarea name="announcement" rows="2" placeholder="{{ t('admin.field.announcement_ph') }}">{{ site.announcement }}</textarea>
+        <small class="field-hint">{{ t('admin.field.announcement_hint') }}</small>
+      </label>
 
       <h3 class="field-group-title">{{ t('admin.field.exposure_title') }}</h3>
       <label class="field">

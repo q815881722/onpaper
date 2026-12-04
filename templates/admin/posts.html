@@ -31,6 +31,13 @@
         <td class="nowrap">{{ row.date }}</td>
         <td class="nowrap muted">{{ row.tag_text }}</td>
         <td class="col-actions">
+          {% if row.kind == "post" %}
+          <form method="post" action="/admin/posts/{{ row.id }}/pin" class="inline-form">
+            <input type="hidden" name="_csrf" value="{{ csrf }}">
+            <input type="hidden" name="pinned" value="{% if row.pinned %}0{% else %}1{% endif %}">
+            <button class="link-btn" type="submit">{{ t('admin.unpin') if row.pinned else t('admin.pin') }}</button>
+          </form>
+          {% endif %}
           <a class="link-btn" href="/admin/posts/{{ row.id }}/edit">{{ t('admin.edit') }}</a>
           <form method="post" action="/admin/posts/{{ row.id }}/delete" class="inline-form" data-confirm="{{ t('admin.confirm_delete_pre') }}{{ row.title }}{{ t('admin.confirm_delete_post') }}">
             <input type="hidden" name="_csrf" value="{{ csrf }}">

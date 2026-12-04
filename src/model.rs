@@ -109,6 +109,13 @@ pub struct Settings {
     /// 新评论是否需要站长审核后才公开。
     #[serde(default = "default_true")]
     pub comments_moderation: bool,
+    /// 首页顶部公告，留空则不显示。纯文本，模板自动转义。
+    #[serde(default)]
+    pub announcement: String,
+    /// 第三方统计跟踪代码（例如 Umami 的 `<script defer src="…" data-website-id="…"></script>`）。
+    /// 留空表示不加载任何外部脚本，CSP 也保持只放行站内。
+    #[serde(default)]
+    pub tracking_code: String,
 
     pub updated_at: i64,
 }
@@ -154,6 +161,8 @@ impl Default for Settings {
             feed_include_dates: false,
             comments_enabled: true,
             comments_moderation: true,
+            announcement: String::new(),
+            tracking_code: String::new(),
             updated_at: 0,
         }
     }

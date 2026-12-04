@@ -11,6 +11,12 @@
 </section>
 {% endif %}
 
+{% if site.announcement %}
+<section class="shell">
+  <div class="announcement">{{ site.announcement }}</div>
+</section>
+{% endif %}
+
 <section class="shell listing">
   <div class="listing-toolbar">
     <form class="search-field" action="/search" method="get" role="search">

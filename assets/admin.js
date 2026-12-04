@@ -616,6 +616,7 @@
 
   function initMisc() {
     initUpdatePanel();
+    initTrackingPanel();
     // 统计页的柱状图：CSP 的 style-src 'self' 禁止内联 style，
     // 高度用 data 属性传递，在这里统一写进 element.style。
     Array.prototype.forEach.call(document.querySelectorAll('.view-bar[data-h]'), function (bar) {
@@ -749,6 +750,25 @@
         }
       });
     }
+  }
+
+  /* ---------------- 统计页：Umami 跟踪代码一键设置 ----------------
+     必须挂在 initMisc() 里：统计页没有编辑器 #content，独立代码块会被提前 return 跳过。 */
+  function initTrackingPanel() {
+    var input = document.getElementById('tracking-code');
+    if (!input) return;
+    var example = document.getElementById('tracking-example');
+    var disable = document.getElementById('tracking-disable');
+    var SAMPLE = '<script defer src="https://umami.520613.xyz/script.js" data-website-id="e5ae59b9-bfc1-4933-9abe-839c1e7d72fb"></script>';
+    if (example) example.addEventListener('click', function () {
+      input.value = SAMPLE;
+      input.focus();
+    });
+    if (disable) disable.addEventListener('click', function () {
+      input.value = '';
+      if (input.form && input.form.requestSubmit) input.form.requestSubmit();
+      else if (input.form) input.form.submit();
+    });
   }
 
   /* ---------------- 程序更新（设置页） ----------------

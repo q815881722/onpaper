@@ -91,6 +91,8 @@ pub struct SettingsForm {
     #[serde(default)]
     pub settings_ext: String,
     #[serde(default)]
+    pub announcement: String,
+    #[serde(default)]
     pub footer_about_url: String,
     #[serde(default)]
     pub footer_show_rss: String,
@@ -512,6 +514,7 @@ pub async fn posts_list(
     let csrf = csrf_from(&st, &headers);
     let data = st.data.load_full();
     let filter = q.status.clone().unwrap_or_default();
+    let pinned = st.store.pinned_ids().unwrap_or_default();
 
     let mut rows: Vec<serde_json::Value> = Vec::new();
     let iter: Vec<&Post> = match filter.as_str() {
@@ -529,6 +532,7 @@ pub async fn posts_list(
             "date": util::fmt_datetime(post.sort_ts()),
             "tag_text": post.tags.join(" · "),
             "views": st.views.of(&post.id),
+            "pinned": pinned.contains(&post.id),
         }));
     }
 
@@ -549,6 +553,37 @@ pub async fn posts_list(
             },
         },
     )
+}
+
+#[derive(Deserialize)]
+pub struct PinForm {
+    #[serde(default)]
+    pub pinned: String,
+    #[serde(default)]
+    pub _csrf: String,
+}
+
+/// 文章置顶。置顶标记单独存表，改完必须换代际清缓存：
+/// 首页缓存的是排好序的卡片列表，不重建就看不到顺序变化。
+pub async fn post_pin(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<PinForm>,
+) -> Response {
+    if !csrf_ok(&st, &headers, &form._csrf) {
+        tracing::warn!(target: "security", "置顶操作 CSRF 校验失败");
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
+    }
+    let id = limited(&id, 64);
+    if !id.is_empty() {
+        if let Err(err) = st.store.set_pinned(&id, form.pinned.trim() == "1") {
+            tracing::error!("设置置顶失败: {err:#}");
+            return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
+        }
+        st.reload().await;
+    }
+    Redirect::to("/admin/posts?ok=1").into_response()
 }
 
 pub async fn post_new(
@@ -840,6 +875,7 @@ pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(
 
     // 旧页面缓存提交的表单没有这些字段，保持原值，别把开关全关掉。
     if form.settings_ext.trim() == "1" {
+        settings.announcement = limited(&form.announcement, 200);
         settings.footer_about_url = sanitize_about_url(&form.footer_about_url);
         settings.footer_show_rss = form.footer_show_rss.trim() == "1";
         settings.footer_show_sitemap = form.footer_show_sitemap.trim() == "1";
@@ -2221,6 +2257,8 @@ pub async fn links_save(
         tracing::error!("保存友链失败: {err:#}");
         return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
     }
+    // 友链页是缓存页：不换代际清缓存，前台会一直吐新增前的旧列表。
+    st.reload().await;
     Redirect::to("/admin/links?ok=1").into_response()
 }
 
@@ -2243,66 +2281,60 @@ pub async fn links_delete(
     let id = limited(&form.id, 64);
     if !id.is_empty() {
         let _ = st.store.delete_link(&id);
+        // 与保存路径同理：删除后必须清缓存，否则前台还留着已删的卡片。
+        st.reload().await;
     }
     Redirect::to("/admin/links?ok=1").into_response()
 }
 
 /* ------------------------------ 站点统计 ------------------------------ */
 
+#[derive(Deserialize)]
+pub struct TrackingForm {
+    #[serde(default)]
+    pub tracking_code: String,
+    #[serde(default)]
+    pub _csrf: String,
+}
+
+/// 只接受一条完整的 `<script ...></script>`，且 src 必须是 http(s)。
+/// 站长是完全可信的，但限制形状能防止误粘贴整段 HTML 把页面结构弄坏；
+/// 而能解析出源地址也意味着 CSP 一定放行得掉，不会出现「保存了却没效果」。
+fn sanitize_tracking_code(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 2000 {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if !lower.starts_with("<script") || !lower.ends_with("</script>") {
+        return None;
+    }
+    if lower.matches("<script").count() != 1 || lower.matches("</script>").count() != 1 {
+        return None;
+    }
+    if !(lower.contains("src=\"") || lower.contains("src='")) {
+        return None;
+    }
+    if render::tracking_origins(s).is_empty() {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// 统计页现在只负责第三方统计（Umami）的配置，不再在服务端存任何访客明细。
+/// 访问数据由 Umami 自己收集，服务端热路径零额外开销。
 pub async fn stats_page(
     State(st): State<AppState>,
     headers: HeaderMap,
     Extension(auth): Extension<AdminUser>,
 ) -> Response {
     let data = st.data.load_full();
-    let trend = st.store.daily_views(30).unwrap_or_default();
-    let max = trend.iter().map(|(_, v)| *v).max().unwrap_or(0).max(1);
-    let bars: Vec<serde_json::Value> = trend
-        .iter()
-        .map(|(day, v)| {
-            serde_json::json!({
-                "day": day,
-                "views": v,
-                "height_pct": (*v * 100 / max) as u64,
-            })
-        })
-        .collect();
-    let mut top: Vec<(String, String, u64)> = data
-        .posts
-        .iter()
-        .map(|p| (p.title.clone(), p.slug.clone(), p.views + st.views.of(&p.id)))
-        .collect::<Vec<_>>();
-    top.sort_by(|a, b| b.2.cmp(&a.2));
-    let top: Vec<serde_json::Value> = top
+    let tracking_code = data.settings.tracking_code.clone();
+    let enabled = !tracking_code.is_empty();
+    let dashboard_url = render::tracking_origins(&tracking_code)
         .into_iter()
-        .take(10)
-        .map(|(title, slug, count)| serde_json::json!({ "title": title, "slug": slug, "count": count }))
-        .collect();
-    let total_30d: u64 = trend.iter().map(|(_, v)| *v).sum();
-
-    // 访客地域 / IP 聚合（数据已在冷路径落盘，这里只读库）
-    let visits = st.store.visits(30).unwrap_or_default();
-    let mut region_map: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-    let mut ip_map: std::collections::HashMap<String, (String, u64)> = std::collections::HashMap::new();
-    let mut visit_total = 0u64;
-    for (_, region, ip, n) in &visits {
-        *region_map.entry(region.clone()).or_insert(0) += *n;
-        let e = ip_map.entry(ip.clone()).or_insert_with(|| (region.clone(), 0));
-        e.1 += *n;
-        visit_total += *n;
-    }
-    let mut regions: Vec<(String, u64)> = region_map.into_iter().collect();
-    regions.sort_by(|a, b| b.1.cmp(&a.1));
-    let regions: Vec<serde_json::Value> = regions.into_iter().take(12)
-        .map(|(name, count)| serde_json::json!({ "name": name, "count": count }))
-        .collect();
-    let mut ips: Vec<(String, String, u64)> = ip_map.into_iter()
-        .map(|(ip, (region, n))| (ip, region, n)).collect();
-    ips.sort_by(|a, b| b.2.cmp(&a.2));
-    let ips: Vec<serde_json::Value> = ips.into_iter().take(20)
-        .map(|(ip, region, count)| serde_json::json!({ "ip": ip, "region": region, "count": count }))
-        .collect();
-
+        .next()
+        .unwrap_or_default();
     admin_page(
         &st,
         "admin/stats.html",
@@ -2311,15 +2343,49 @@ pub async fn stats_page(
             user => auth.username,
             csrf => csrf_from(&st, &headers),
             active => "stats",
-            bars => bars,
-            top => top,
-            total_30d => total_30d,
-            regions => regions,
-            visitor_ips => ips,
-            visit_total => visit_total,
+            tracking_code => tracking_code,
+            enabled => enabled,
+            dashboard_url => dashboard_url,
             pending_comments => st.store.all_comments().map(|c| c.iter().filter(|x| x.is_pending()).count()).unwrap_or(0),
         },
     )
+}
+
+/// 保存跟踪代码。保存后 reload 会换代际、清缓存、重建页面与 CSP，
+/// 所以前台不需要刷新 CDN 之外的任何东西就能立刻生效。
+pub async fn stats_tracking_save(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<TrackingForm>,
+) -> Response {
+    if !csrf_ok(&st, &headers, &form._csrf) {
+        tracing::warn!(target: "security", "跟踪代码保存 CSRF 校验失败");
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
+    }
+    let code = if form.tracking_code.trim().is_empty() {
+        String::new()
+    } else {
+        match sanitize_tracking_code(&form.tracking_code) {
+            Some(c) => c,
+            None => return render::error_page(StatusCode::BAD_REQUEST, "跟踪代码格式不正确：需要一段完整的 <script src=\"https://…\"></script>"),
+        }
+    };
+    let mut settings = match st.store.settings() {
+        Ok(Some(s)) => s,
+        Ok(None) => Settings::default(),
+        Err(err) => {
+            tracing::error!("读取设置失败，已拒绝保存以免覆盖: {err:#}");
+            return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "读取当前设置失败，请稍后重试");
+        }
+    };
+    settings.tracking_code = code;
+    settings.updated_at = util::now_secs();
+    if let Err(err) = st.store.save_settings(&settings) {
+        tracing::error!("保存跟踪代码失败: {err:#}");
+        return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
+    }
+    st.reload().await;
+    redirect_with("/admin/stats", "1")
 }
 
 /// 系统监控：纯读内存计数与进程状态，不碰任何热路径。
@@ -2333,7 +2399,6 @@ pub async fn system_page(
     let db_bytes = st.store.db_size();
     let posts = st.data.load().posts.len();
     let views = st.views.total();
-    let visitors = st.visits.total();
     let suspicious = st.shield.suspicious.load(Ordering::Relaxed);
     // Linux 上从 /proc 读 RSS；其它平台留空，不影响功能。
     let rss_kb = std::fs::read_to_string("/proc/self/status")
@@ -2359,7 +2424,6 @@ pub async fn system_page(
             db_mb => format!("{:.1}", db_bytes as f64 / 1024.0 / 1024.0),
             posts => posts,
             views => views,
-            visitors => visitors,
             cache_hits => hits,
             cache_misses => misses,
             cache_pages => cached,

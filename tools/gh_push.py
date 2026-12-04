@@ -124,7 +124,9 @@ def main():
     print(f"local={len(local_files)} remote={len(remote_files)} "
           f"上传={len(to_upload)} 删除={len(to_delete)}")
 
-    entries = [{"path": p, "sha": None} for p in to_delete]
+    # 删除条目也必须带 mode/type，否则 GitHub 返回 422 "Must supply a valid tree.mode"。
+    entries = [{"path": p, "mode": remote_files[p][0], "type": "blob", "sha": None}
+               for p in to_delete]
     for path, (mode, sha) in to_upload.items():
         raw = subprocess.run(["git", "cat-file", "blob", sha],
                              capture_output=True, check=True).stdout

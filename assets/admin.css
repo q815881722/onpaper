@@ -77,7 +77,7 @@
   border: 1px solid transparent;
   color: var(--ink-2);
   font-size: 0.875rem;
-  transition: color 0.18s, background 0.18s, border-color 0.18s;
+  transition: color 0.18s, background 0.18s, border-color 0.18s, transform 0.18s var(--ease);
 }
 
 .admin-nav a:hover {
@@ -2071,4 +2071,125 @@ select {
 .badge-ok {
   color: var(--accent, #5b7c6b);
   font-weight: 700;
+}
+
+/* ---------------- 统计：第三方跟踪代码设置 ---------------- */
+
+.stat-link {
+  color: var(--accent-ink);
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-decoration: none;
+  transition: transform 0.18s var(--ease);
+}
+
+.stat-link:hover {
+  transform: translateX(2px);
+}
+
+.tracking-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tracking-form .field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tracking-input {
+  width: 100%;
+  min-height: 104px;
+  padding: 12px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--glass-quiet);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  line-height: 1.7;
+  resize: vertical;
+  overflow-wrap: anywhere;
+  transition: border-color 0.18s var(--ease), box-shadow 0.18s var(--ease);
+}
+
+.tracking-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.tracking-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 38px;
+  padding: 8px 16px;
+  border: 1px solid var(--glass-border);
+  border-radius: 11px;
+  background: var(--glass-quiet);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 0.84rem;
+  cursor: pointer;
+  transition: transform 0.18s var(--ease), border-color 0.18s var(--ease),
+    background 0.18s var(--ease), box-shadow 0.18s var(--ease);
+}
+
+.btn:hover {
+  transform: translateY(-1px);
+  color: var(--ink);
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-sm), var(--glass-sheen);
+}
+
+.btn:active {
+  transform: translateY(0);
+}
+
+.btn.primary {
+  border-color: transparent;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  color: #fff;
+  box-shadow: var(--shadow-sm);
+}
+
+[data-theme="dark"] .btn.primary {
+  color: #201710;
+}
+
+/* ---------------- 后台玻璃收尾：轻悬浮与边缘高光 ---------------- */
+
+.panel,
+.stat-card {
+  transition: transform 0.28s var(--ease), box-shadow 0.28s var(--ease),
+    border-color 0.28s var(--ease);
+}
+
+@media (hover: hover) {
+  .stat-card:hover {
+    transform: translateY(-3px);
+    box-shadow: var(--shadow-md), var(--glass-sheen);
+    border-color: var(--glass-border);
+  }
+
+  .panel:hover {
+    box-shadow: var(--shadow-md), var(--glass-sheen);
+  }
+}
+
+.admin-nav a {
+  -webkit-tap-highlight-color: transparent;
+}
+
+.admin-nav a:hover {
+  transform: translateX(2px);
 }

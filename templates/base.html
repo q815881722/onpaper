@@ -19,7 +19,7 @@
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/assets/icon-192.png">
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="stylesheet" href="/assets/style.css?v=410">
+<link rel="stylesheet" href="/assets/style.css?v=412">
 <script src="/assets/theme.js"></script>
 </head>
 <body data-lang="{{ lang }}">
@@ -68,7 +68,9 @@
     </p>
   </div>
 </footer>
-<script src="/assets/app.js?v=410" defer></script>
+<script src="/assets/app.js?v=412" defer></script>
 {% block scripts %}{% endblock %}
+{# 第三方统计（Umami 等）：代码由站长在后台「统计」页粘贴，CSP 会同步放行其域名 #}
+{% if site.tracking_code %}{{ site.tracking_code|safe }}{% endif %}
 </body>
 </html>

@@ -20,9 +20,7 @@ mod store;
 mod updater;
 mod util;
 mod views;
-mod visits;
 mod web;
-mod geoip;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -75,8 +73,6 @@ pub struct Inner {
     pub login: Arc<guard::LoginGuard>,
     pub shield: Arc<guard::Shield>,
     pub views: Arc<views::ViewCounter>,
-    /// 访客 IP 计数：热路径只有一次原子自增，GeoIP 解析放在冷路径。
-    pub visits: Arc<visits::VisitCounter>,
     /// 浏览量落盘的串行闸门。
     /// 定时任务与退出路径都会「快照 → 写库 → 扣减」，两条路径若同时跑，
     /// 同一批增量会被写两遍（DB 多算），扣减也会互相踩。
@@ -121,6 +117,8 @@ impl AppState {
         render::bump_generation();
         match store::load_site(&self.store) {
             Ok(data) => {
+                // CSP 必须与即将重建的缓存页同代际：先更新，再清缓存预热。
+                render::set_tracking_csp(&data.settings.tracking_code);
                 self.data.store(Arc::new(data));
                 self.refresh_base_url();
                 self.cache.clear();
@@ -308,6 +306,8 @@ async fn run() -> anyhow::Result<()> {
 
     let store = store::Store::open(&data_dir)?;
     let settings = store::ensure_settings(&store)?;
+    // 外部统计脚本的域名要先于首次预warm 放行，否则首页缓存会把拦截版 CSP 烘死。
+    render::set_tracking_csp(&settings.tracking_code);
 
     let seeded = store::seed_if_empty(&store)?;
     if seeded {
@@ -382,7 +382,6 @@ async fn run() -> anyhow::Result<()> {
             env_or("ONPAPER_RATE_ASSETS", "2400").parse().unwrap_or(2400),
         ),
         views: Arc::new(views::ViewCounter::new()),
-        visits: Arc::new(visits::VisitCounter::new()),
         views_flush: std::sync::Mutex::new(()),
         base_url_cell: Arc::new(ArcSwap::from_pointee(String::new())),
         shutdown: Arc::new(tokio::sync::Notify::new()),
@@ -426,7 +425,6 @@ async fn run() -> anyhow::Result<()> {
                     if n > 0 {
                         tracing::debug!("浏览量已落盘 {n} 篇");
                     }
-                    flush_visits(&st);
                 })
                 .await;
             }
@@ -471,12 +469,14 @@ async fn run() -> anyhow::Result<()> {
         .route("/admin/links/save", post(admin::links_save))
         .route("/admin/links/delete", post(admin::links_delete))
         .route("/admin/stats", get(admin::stats_page))
+        .route("/admin/stats/tracking", post(admin::stats_tracking_save))
         .route("/admin/system", get(admin::system_page))
         .route("/admin/posts", get(admin::posts_list))
         .route("/admin/posts/new", get(admin::post_new))
         .route("/admin/posts/{id}/edit", get(admin::post_edit))
         .route("/admin/posts/save", post(admin::post_save))
         .route("/admin/posts/{id}/delete", post(admin::post_delete))
+        .route("/admin/posts/{id}/pin", post(admin::post_pin))
         .route("/admin/preview", post(admin::preview))
         .route("/admin/media", get(admin::media_page))
         .route("/admin/media/delete", post(admin::media_delete))
@@ -613,7 +613,6 @@ async fn run() -> anyhow::Result<()> {
     if flushed > 0 {
         tracing::info!("退出前落盘浏览量 {flushed} 篇");
     }
-    flush_visits(&state);
     Ok(())
 }
 
@@ -622,32 +621,6 @@ async fn run() -> anyhow::Result<()> {
 /// 定时任务（每 5 分钟）与退出路径共用这一个入口，靠 `views_flush`
 /// 串行化 —— 否则两轮快照各扣一次，`settle` 就会越界（见那里的注释）。
 /// 只在这两条冷路径上取锁，命中路径完全不碰。
-/// 把内存里的访客 IP 增量聚合后落盘。GeoIP 查询、字符串拼接都在这条
-/// 冷路径上；命中路径全程只有一个原子自增。
-fn flush_visits(state: &AppState) {
-    let rows = state.visits.take();
-    if rows.is_empty() {
-        return;
-    }
-    let mut by_key: std::collections::HashMap<(String, String), u64> = std::collections::HashMap::new();
-    for (ip, n) in rows {
-        let region = geoip::region(ip);
-        *by_key.entry((region.to_string(), ip.to_string())).or_insert(0) += n;
-    }
-    let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    let batch: Vec<(String, String, u64)> = by_key
-        .into_iter()
-        .map(|((region, ip), n)| (region, ip, n))
-        .collect();
-    if let Err(err) = state.store.add_visits(&day, &batch) {
-        tracing::warn!("访客统计落盘失败: {err:#}");
-    }
-    // 只保留最近 30 天
-    if let Err(err) = state.store.prune_visits(30) {
-        tracing::warn!("访客统计清理失败: {err:#}");
-    }
-}
-
 fn flush_views(state: &AppState) -> usize {
     let _guard = match state.views_flush.lock() {
         Ok(g) => g,
@@ -660,12 +633,6 @@ fn flush_views(state: &AppState) -> usize {
     match state.store.add_views(&snapshot) {
         Ok(n) => {
             state.views.settle(&snapshot);
-            // 趋势只记录本次真正落盘的增量，不重复累计。
-            // 这是冷路径（5 分钟一次 + 退出），写库成本可以忽略。
-            let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
-            if let Err(err) = state.store.add_daily_views(&day, n as u64) {
-                tracing::warn!("写入浏览量趋势失败: {err:#}");
-            }
             n
         }
         Err(err) => {

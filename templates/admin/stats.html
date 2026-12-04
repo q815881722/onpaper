@@ -5,64 +5,31 @@
 
 {% block content %}
 <div class="stat-grid">
-  <div class="stat-card"><span class="stat-label">{{ t('admin.stats.total') }}</span><strong class="stat-value">{{ total_30d }}</strong></div>
-  <div class="stat-card"><span class="stat-label">{{ t('admin.stats.visitors') }}</span><strong class="stat-value">{{ visit_total }}</strong></div>
+  <div class="stat-card"><span class="stat-label">{{ t('admin.stats.status') }}</span><strong class="stat-value">{% if enabled %}{{ t('admin.stats.status_on') }}{% else %}{{ t('admin.stats.status_off') }}{% endif %}</strong></div>
   <div class="stat-card"><span class="stat-label">{{ t('admin.comments.pending') }}</span><strong class="stat-value">{{ pending_comments }}</strong></div>
+  {% if dashboard_url %}
+  <div class="stat-card"><a class="stat-link" href="{{ dashboard_url }}" target="_blank" rel="noopener">{{ t('admin.stats.dashboard') }} ↗</a></div>
+  {% endif %}
 </div>
 
 <div class="panel-grid">
   <section class="panel panel-full">
-    <h2 class="panel-title">{{ t('admin.stats.trend') }}</h2>
-    {% if bars %}
-    <div class="view-trend">
-      {% for bar in bars %}
-      <div class="view-bar-wrap" title="{{ bar.day }}: {{ bar.views }}">
-        <div class="view-bar" data-h="{{ bar.height_pct }}"></div>
-        <span class="view-bar-label">{{ bar.day[5:] }}</span>
+    <h2 class="panel-title">{{ t('admin.stats.umami_title') }}</h2>
+    <p class="panel-note">{{ t('admin.stats.umami_desc') }}</p>
+
+    <form class="tracking-form" method="post" action="/admin/stats/tracking">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <label class="field">
+        <span>{{ t('admin.stats.tracking_code') }}</span>
+        <textarea class="tracking-input" id="tracking-code" name="tracking_code" rows="4" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder='&lt;script defer src="https://umami.520613.xyz/script.js" data-website-id="…"&gt;&lt;/script&gt;'>{{ tracking_code }}</textarea>
+      </label>
+      <p class="panel-note">{{ t('admin.stats.hint') }}</p>
+      <div class="tracking-actions">
+        <button type="button" class="btn" id="tracking-example">{{ t('admin.stats.example') }}</button>
+        <button type="submit" class="btn primary">{{ t('admin.stats.apply') }}</button>
+        <button type="button" class="btn" id="tracking-disable">{{ t('admin.stats.disable') }}</button>
       </div>
-      {% endfor %}
-    </div>
-    {% else %}
-    <p class="mini-empty">{{ t('admin.stats.none') }}</p>
-    {% endif %}
-  </section>
-
-  <section class="panel panel-full">
-    <h2 class="panel-title">{{ t('admin.stats.top') }}</h2>
-    <ul class="mini-list">
-      {% for item in top %}
-      <li>
-        <a href="/post/{{ item.slug }}" target="_blank" rel="noopener">{{ item.title }}</a>
-        <span class="mini-meta">{{ item.count }}{{ t('admin.views_unit') }}</span>
-      </li>
-      {% endfor %}
-      {% if not top %}<li class="mini-empty">{{ t('admin.stats.none') }}</li>{% endif %}
-    </ul>
-  </section>
-
-  <section class="panel">
-    <h2 class="panel-title">{{ t('admin.stats.regions') }}</h2>
-    <ul class="mini-list">
-      {% for r in regions %}
-      <li><span>{{ r.name }}</span><span class="mini-meta">{{ r.count }}{{ t('admin.views_unit') }}</span></li>
-      {% endfor %}
-      {% if not regions %}<li class="mini-empty">{{ t('admin.stats.none') }}</li>{% endif %}
-    </ul>
-  </section>
-
-  <section class="panel">
-    <h2 class="panel-title">{{ t('admin.stats.ips') }}</h2>
-    <div class="table-wrap">
-      <table class="admin-table">
-        <thead><tr><th>{{ t('admin.stats.ip') }}</th><th>{{ t('admin.stats.region') }}</th><th>{{ t('admin.stats.count') }}</th></tr></thead>
-        <tbody>
-          {% for v in visitor_ips %}
-          <tr><td><code>{{ v.ip }}</code></td><td>{{ v.region }}</td><td>{{ v.count }}</td></tr>
-          {% endfor %}
-          {% if not visitor_ips %}<tr><td colspan="3" class="mini-empty">{{ t('admin.stats.none') }}</td></tr>{% endif %}
-        </tbody>
-      </table>
-    </div>
+    </form>
   </section>
 </div>
 {% endblock %}

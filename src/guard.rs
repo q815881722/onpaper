@@ -544,11 +544,6 @@ pub async fn shield_middleware(State(st): State<AppState>, req: Request, next: N
         let lang = crate::i18n::from_headers(req.headers(), "zh-CN");
         return too_many(retry_after, lang);
     }
-    // 访客统计只记动态页面（排除静态资源与被限速的请求）。
-    // 热路径只是一次分片原子自增：没有 GeoIP 查询、没有字符串分配。
-    if !path.starts_with("/assets/") && !path.starts_with("/uploads/") {
-        st.visits.record(ip);
-    }
     next.run(req).await
 }
 
