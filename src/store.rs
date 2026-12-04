@@ -20,6 +20,8 @@ const LINKS: TableDefinition<&str, &[u8]> = TableDefinition::new("links");
 /// 每日浏览量快照：key 是 `YYYY-MM-DD`，value 是当天累计增量。
 /// 由 `flush_views` 落盘时顺手写一条，后台统计面板读它画趋势。
 const DAILY_VIEWS: TableDefinition<&str, &[u8]> = TableDefinition::new("daily_views");
+/// 访客统计：key 形如 `2026-12-04|中国·福建省|1.2.3.4`，value 是次数。
+const VISITS: TableDefinition<&str, u64> = TableDefinition::new("visits");
 
 /// redb 封装：写入走这里，读取几乎全在内存索引里完成。
 pub struct Store {
@@ -44,6 +46,7 @@ impl Store {
             txn.open_table(COMMENTS)?;
             txn.open_table(LINKS)?;
             txn.open_table(DAILY_VIEWS)?;
+            txn.open_table(VISITS)?;
         }
         txn.commit()?;
 
@@ -217,6 +220,22 @@ impl Store {
         {
             let mut table = txn.open_table(META)?;
             table.insert("settings", bytes.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn meta_get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(META)?;
+        Ok(table.get(key)?.map(|v| v.value().to_vec()))
+    }
+
+    pub fn meta_set(&self, key: &str, value: &[u8]) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(META)?;
+            table.insert(key, value)?;
         }
         txn.commit()?;
         Ok(())
@@ -500,6 +519,68 @@ impl Store {
         Ok(())
     }
 
+    /// 批量累加访客计数。key = `日期|地域|IP`，一次事务写完。
+    pub fn add_visits(&self, day: &str, rows: &[(String, String, u64)]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(VISITS)?;
+            for (region, ip, n) in rows {
+                let key = format!("{day}|{region}|{ip}");
+                let prev = table.get(key.as_str())?.map(|g| g.value()).unwrap_or(0);
+                table.insert(key.as_str(), prev.saturating_add(*n))?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// 读取最近 n 天的访客明细。返回 (日期, 地域, IP, 次数)。
+    pub fn visits(&self, days: usize) -> Result<Vec<(String, String, String, u64)>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(VISITS)?;
+        let cutoff = (chrono::Utc::now().date_naive() - chrono::Duration::days(days as i64 - 1))
+            .format("%Y-%m-%d").to_string();
+        let mut out = Vec::new();
+        for item in table.iter()? {
+            let (key, value) = item?;
+            let key = key.value();
+            let mut parts = key.splitn(3, '|');
+            let day = parts.next().unwrap_or("");
+            if day < cutoff.as_str() {
+                continue;
+            }
+            let region = parts.next().unwrap_or("未知");
+            let ip = parts.next().unwrap_or("");
+            out.push((day.to_string(), region.to_string(), ip.to_string(), value.value()));
+        }
+        Ok(out)
+    }
+
+    /// 清理超过 keep_days 天的访客明细，避免库无限增长。
+    pub fn prune_visits(&self, keep_days: usize) -> Result<usize> {
+        let cutoff = (chrono::Utc::now().date_naive() - chrono::Duration::days(keep_days as i64))
+            .format("%Y-%m-%d").to_string();
+        let txn = self.db.begin_write()?;
+        let mut removed = 0;
+        {
+            let mut table = txn.open_table(VISITS)?;
+            let keys: Vec<String> = table.iter()?
+                .filter_map(|item| item.ok())
+                .filter(|(k, _)| k.value().split('|').next().unwrap_or("") < cutoff.as_str())
+                .map(|(k, _)| k.value().to_string())
+                .collect();
+            for key in keys {
+                table.remove(key.as_str())?;
+                removed += 1;
+            }
+        }
+        txn.commit()?;
+        Ok(removed)
+    }
+
     /// 最近 n 天的浏览量（含没有数据的日子，值为 0）。
     pub fn daily_views(&self, days: usize) -> Result<Vec<(String, u64)>> {
         let txn = self.db.begin_read()?;
@@ -620,11 +701,25 @@ pub fn reset_admin_password(store: &Store, username: &str, password: &str) -> Re
 }
 
 pub fn ensure_settings(store: &Store) -> Result<Settings> {
-    if let Some(s) = store.settings()? {
+    if let Some(mut s) = store.settings()? {
+        // 一次性隐私收敛（v0.4.13）：老库里这三项默认是开的，会把整站
+        // 文章 slug（UUIDv7 内含时间戳）和 lastmod 时间线一次暴露出去。
+        // 只迁移一次，之后站长可在后台按自己的 SEO 需求改回。
+        const MIGRATED: &str = "privacy_defaults_v2";
+        if store.meta_get(MIGRATED)?.is_none() {
+            s.footer_show_rss = false;
+            s.footer_show_sitemap = false;
+            s.sitemap_lastmod = false;
+            s.sitemap_include_posts = false;
+            s.feed_include_dates = false;
+            store.save_settings(&s)?;
+            store.meta_set(MIGRATED, b"1")?;
+        }
         return Ok(s);
     }
     let s = Settings::default();
     store.save_settings(&s)?;
+    let _ = store.meta_set("privacy_defaults_v2", b"1");
     Ok(s)
 }
 

@@ -6,6 +6,7 @@
 {% block content %}
 <div class="stat-grid">
   <div class="stat-card"><span class="stat-label">{{ t('admin.stats.total') }}</span><strong class="stat-value">{{ total_30d }}</strong></div>
+  <div class="stat-card"><span class="stat-label">{{ t('admin.stats.visitors') }}</span><strong class="stat-value">{{ visit_total }}</strong></div>
   <div class="stat-card"><span class="stat-label">{{ t('admin.comments.pending') }}</span><strong class="stat-value">{{ pending_comments }}</strong></div>
 </div>
 
@@ -37,6 +38,31 @@
       {% endfor %}
       {% if not top %}<li class="mini-empty">{{ t('admin.stats.none') }}</li>{% endif %}
     </ul>
+  </section>
+
+  <section class="panel">
+    <h2 class="panel-title">{{ t('admin.stats.regions') }}</h2>
+    <ul class="mini-list">
+      {% for r in regions %}
+      <li><span>{{ r.name }}</span><span class="mini-meta">{{ r.count }}{{ t('admin.views_unit') }}</span></li>
+      {% endfor %}
+      {% if not regions %}<li class="mini-empty">{{ t('admin.stats.none') }}</li>{% endif %}
+    </ul>
+  </section>
+
+  <section class="panel">
+    <h2 class="panel-title">{{ t('admin.stats.ips') }}</h2>
+    <div class="table-wrap">
+      <table class="admin-table">
+        <thead><tr><th>{{ t('admin.stats.ip') }}</th><th>{{ t('admin.stats.region') }}</th><th>{{ t('admin.stats.count') }}</th></tr></thead>
+        <tbody>
+          {% for v in visitor_ips %}
+          <tr><td><code>{{ v.ip }}</code></td><td>{{ v.region }}</td><td>{{ v.count }}</td></tr>
+          {% endfor %}
+          {% if not visitor_ips %}<tr><td colspan="3" class="mini-empty">{{ t('admin.stats.none') }}</td></tr>{% endif %}
+        </tbody>
+      </table>
+    </div>
   </section>
 </div>
 {% endblock %}

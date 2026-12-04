@@ -2278,6 +2278,30 @@ pub async fn stats_page(
         .map(|(title, slug, count)| serde_json::json!({ "title": title, "slug": slug, "count": count }))
         .collect();
     let total_30d: u64 = trend.iter().map(|(_, v)| *v).sum();
+
+    // 访客地域 / IP 聚合（数据已在冷路径落盘，这里只读库）
+    let visits = st.store.visits(30).unwrap_or_default();
+    let mut region_map: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut ip_map: std::collections::HashMap<String, (String, u64)> = std::collections::HashMap::new();
+    let mut visit_total = 0u64;
+    for (_, region, ip, n) in &visits {
+        *region_map.entry(region.clone()).or_insert(0) += *n;
+        let e = ip_map.entry(ip.clone()).or_insert_with(|| (region.clone(), 0));
+        e.1 += *n;
+        visit_total += *n;
+    }
+    let mut regions: Vec<(String, u64)> = region_map.into_iter().collect();
+    regions.sort_by(|a, b| b.1.cmp(&a.1));
+    let regions: Vec<serde_json::Value> = regions.into_iter().take(12)
+        .map(|(name, count)| serde_json::json!({ "name": name, "count": count }))
+        .collect();
+    let mut ips: Vec<(String, String, u64)> = ip_map.into_iter()
+        .map(|(ip, (region, n))| (ip, region, n)).collect();
+    ips.sort_by(|a, b| b.2.cmp(&a.2));
+    let ips: Vec<serde_json::Value> = ips.into_iter().take(20)
+        .map(|(ip, region, count)| serde_json::json!({ "ip": ip, "region": region, "count": count }))
+        .collect();
+
     admin_page(
         &st,
         "admin/stats.html",
@@ -2289,6 +2313,9 @@ pub async fn stats_page(
             bars => bars,
             top => top,
             total_30d => total_30d,
+            regions => regions,
+            visitor_ips => ips,
+            visit_total => visit_total,
             pending_comments => st.store.all_comments().map(|c| c.iter().filter(|x| x.is_pending()).count()).unwrap_or(0),
         },
     )

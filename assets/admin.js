@@ -615,6 +615,7 @@
   }
 
   function initMisc() {
+    initUpdatePanel();
     // 统计页的柱状图：CSP 的 style-src 'self' 禁止内联 style，
     // 高度用 data 属性传递，在这里统一写进 element.style。
     Array.prototype.forEach.call(document.querySelectorAll('.view-bar[data-h]'), function (bar) {
@@ -751,7 +752,10 @@
   }
 
   /* ---------------- 程序更新（设置页） ----------------
-     文案全部由服务端经 t() 写进 data-*，避免英文界面漏出中文。 */
+     文案全部由服务端经 t() 写进 data-*，避免英文界面漏出中文。
+     必须放在 initMisc() 里调用：非编辑器页在前面就 return 了，
+     独立代码块永远执行不到（v0.4.12 三个按钮点击无反应的根因）。 */
+  function initUpdatePanel() {
   var updatePanel = document.getElementById('update-panel');
   if (updatePanel) {
     var labels = document.getElementById('update-i18n');
@@ -875,5 +879,6 @@
       post('/admin/settings/update/discard').then(reloadSoon)
         .catch(function (err) { say(err.message, false); });
     });
+  }
   }
 })();

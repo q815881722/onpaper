@@ -2324,7 +2324,7 @@ html.is-locked body {
 
 /* ---------------- 评论区 ---------------- */
 .comments {
-  max-width: var(--measure, 760px);
+  max-width: min(100%, var(--narrow));
   margin: 56px auto 0;
   padding: 28px 0 0;
   border-top: 1px solid var(--line, #e6e2db);
@@ -2351,7 +2351,8 @@ html.is-locked body {
 .comment-item {
   padding: 14px 16px;
   border-radius: 10px;
-  background: var(--card, #fff);
+  background: var(--glass-quiet);
+  box-shadow: var(--shadow-xs);
   border: 1px solid var(--line, #e6e2db);
 }
 
@@ -2419,7 +2420,8 @@ html.is-locked body {
   padding: 10px 12px;
   border: 1px solid var(--line, #e6e2db);
   border-radius: 8px;
-  background: var(--card, #fff);
+  background: var(--glass-quiet);
+  box-shadow: var(--shadow-xs);
   color: var(--ink, #222);
   font: inherit;
   font-size: 0.9rem;
@@ -2486,7 +2488,8 @@ html.is-locked body {
 .link-card {
   padding: 18px;
   border-radius: 12px;
-  background: var(--card, #fff);
+  background: var(--glass-quiet);
+  box-shadow: var(--shadow-xs);
   border: 1px solid var(--line, #e6e2db);
   transition: transform 0.15s ease, box-shadow 0.15s ease;
 }

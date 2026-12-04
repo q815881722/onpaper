@@ -601,6 +601,12 @@ const TABLE: &[(&'static str, Entry)] = &[
     ("admin.stats.total", ("30 天合计", "30-day total")),
     ("admin.stats.top", ("热门文章", "Top posts")),
     ("admin.stats.none", ("暂无浏览量数据。", "No view data yet.")),
+    ("admin.stats.visitors", ("访客数", "Visitors")),
+    ("admin.stats.regions", ("访客地域", "Visitor regions")),
+    ("admin.stats.ips", ("访客 IP", "Visitor IPs")),
+    ("admin.stats.ip", ("IP 地址", "IP address")),
+    ("admin.stats.region", ("归属地", "Region")),
+    ("admin.stats.count", ("次数", "Hits")),
     ("admin.field.comments_enabled", ("开放访客评论", "Allow visitor comments")),
     ("admin.field.comments_moderation", ("评论需要审核", "Moderate new comments")),
 ];

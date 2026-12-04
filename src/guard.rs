@@ -37,6 +37,14 @@ use crate::AppState;
 /// 默认 `hops = 1`（前面有一层反代）；两层反代时设 2，以此类推。
 pub fn real_ip(headers: &HeaderMap, addr: SocketAddr, trust_proxy: bool, hops: usize) -> IpAddr {
     if trust_proxy {
+        // Cloudflare / 多数 CDN 会把访客真实 IP 放进自己的专用头，
+        // 这个头由 CDN 整条覆盖，客户端无法追加，比 XFF 更可信。
+        for name in ["cf-connecting-ip", "x-real-client-ip", "true-client-ip"] {
+            if let Some(ip) = headers.get(name).and_then(|v| v.to_str().ok())
+                .and_then(|raw| raw.trim().parse::<IpAddr>().ok()) {
+                return normalise(ip);
+            }
+        }
         if let Some(ip) = forwarded_ip(headers, hops) {
             return normalise(ip);
         }
@@ -536,6 +544,11 @@ pub async fn shield_middleware(State(st): State<AppState>, req: Request, next: N
         let lang = crate::i18n::from_headers(req.headers(), "zh-CN");
         return too_many(retry_after, lang);
     }
+    // 访客统计只记动态页面（排除静态资源与被限速的请求）。
+    // 热路径只是一次分片原子自增：没有 GeoIP 查询、没有字符串分配。
+    if !path.starts_with("/assets/") && !path.starts_with("/uploads/") {
+        st.visits.record(ip);
+    }
     next.run(req).await
 }
 
@@ -552,6 +565,15 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("x-forwarded-for", raw.parse().unwrap());
         h
+    }
+
+    #[test]
+    fn cloudflare_header_takes_priority_when_trusted() {
+        let mut h = xff("1.2.3.4, 203.0.113.7");
+        h.insert("cf-connecting-ip", "198.51.100.9".parse().unwrap());
+        assert_eq!(real_ip(&h, peer(), true, 1), "198.51.100.9".parse::<IpAddr>().unwrap());
+        // 没信任反代时 CDN 头一律忽略
+        assert_eq!(real_ip(&h, peer(), false, 1), peer().ip());
     }
 
     /// 最左边那条是访客自己写的。Nginx 的 $proxy_add_x_forwarded_for 是追加，
