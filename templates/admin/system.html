@@ -1,0 +1,42 @@
+{% extends "admin/layout.html" %}
+
+{% block title %}{{ t('admin.system.title') }}{% endblock %}
+{% block heading %}{{ t('admin.system.title') }}{% endblock %}
+
+{% block content %}
+<div class="stat-grid">
+  <div class="stat-card"><span class="stat-label">{{ t('admin.system.version') }}</span><strong class="stat-value">v{{ version }}</strong></div>
+  <div class="stat-card"><span class="stat-label">{{ t('admin.system.uptime') }}</span><strong class="stat-value">{{ uptime }}</strong></div>
+  <div class="stat-card"><span class="stat-label">{{ t('admin.system.rss') }}</span><strong class="stat-value">{{ rss }}</strong></div>
+  <div class="stat-card"><span class="stat-label">{{ t('admin.system.db') }}</span><strong class="stat-value">{{ db_mb }} MB</strong></div>
+</div>
+
+<div class="panel-grid">
+  <section class="panel">
+    <h2 class="panel-title">{{ t('admin.system.content') }}</h2>
+    <div class="kv-list">
+      <div class="kv-row"><dt>{{ t('admin.system.posts') }}</dt><dd>{{ posts }}</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.system.views') }}</dt><dd>{{ views }}</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.system.visitors') }}</dt><dd>{{ visitors }}</dd></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2 class="panel-title">{{ t('admin.system.cache') }}</h2>
+    <div class="kv-list">
+      <div class="kv-row"><dt>{{ t('admin.system.hit_rate') }}</dt><dd>{{ hit_rate }}</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.system.hits') }}</dt><dd>{{ cache_hits }}</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.system.misses') }}</dt><dd>{{ cache_misses }}</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.system.pages') }}</dt><dd>{{ cache_pages }}</dd></div>
+    </div>
+  </section>
+
+  <section class="panel panel-full">
+    <h2 class="panel-title">{{ t('admin.system.security') }}</h2>
+    <div class="kv-list">
+      <div class="kv-row"><dt>{{ t('admin.system.suspicious') }}</dt><dd>{{ suspicious }}</dd></div>
+    </div>
+    <p class="panel-note">{{ t('admin.system.hint') }}</p>
+  </section>
+</div>
+{% endblock %}

@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Extension, Multipart, Path, Query, Request, State};
@@ -2317,6 +2318,53 @@ pub async fn stats_page(
             visitor_ips => ips,
             visit_total => visit_total,
             pending_comments => st.store.all_comments().map(|c| c.iter().filter(|x| x.is_pending()).count()).unwrap_or(0),
+        },
+    )
+}
+
+/// 系统监控：纯读内存计数与进程状态，不碰任何热路径。
+pub async fn system_page(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<AdminUser>,
+) -> Response {
+    let uptime = st.started.elapsed().as_secs();
+    let (hits, misses, cached) = st.cache.stats();
+    let db_bytes = st.store.db_size();
+    let posts = st.data.load().posts.len();
+    let views = st.views.total();
+    let visitors = st.visits.total();
+    let suspicious = st.shield.suspicious.load(Ordering::Relaxed);
+    // Linux 上从 /proc 读 RSS；其它平台留空，不影响功能。
+    let rss_kb = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:"))
+            .and_then(|l| l.split_whitespace().nth(1)).map(|v| v.to_string()));
+    let hit_rate = if hits + misses > 0 {
+        format!("{:.1}%", hits as f64 * 100.0 / (hits + misses) as f64)
+    } else {
+        "—".to_string()
+    };
+    admin_page(
+        &st,
+        "admin/system.html",
+        context! {
+            site => &st.data.load_full().settings,
+            user => auth.username,
+            csrf => csrf_from(&st, &headers),
+            active => "system",
+            version => crate::updater::current_version(),
+            uptime => format!("{}d {}h {}m", uptime / 86400, (uptime % 86400) / 3600, (uptime % 3600) / 60),
+            rss => rss_kb.unwrap_or_else(|| "—".into()),
+            db_mb => format!("{:.1}", db_bytes as f64 / 1024.0 / 1024.0),
+            posts => posts,
+            views => views,
+            visitors => visitors,
+            cache_hits => hits,
+            cache_misses => misses,
+            cache_pages => cached,
+            hit_rate => hit_rate,
+            suspicious => suspicious,
         },
     )
 }
