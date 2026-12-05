@@ -31,9 +31,24 @@ fn submit_limiter() -> &'static RateLimiter {
     SUBMIT_LIMIT.get_or_init(|| RateLimiter::new(5, Duration::from_secs(600)))
 }
 
-/// 评论列表限流：每 IP 每分钟 120 次，分片与全站额度独立。
-/// 索引化之后单次成本已经很低，这一层只是拦住「拿同一篇文章狂刷」的读放大。
+/// 评论列表限流：每 (IP, 文章) 每分钟 120 次，分片与全站额度独立。
+///
+/// **必须按文章分桶，不能只按 IP**：校园网、公司出口、运营商 CGNAT 后面
+/// 几十个读者共用一个公网 IP，纯 IP 分桶等于让整栋楼共享 120 次/分钟，
+/// 超过就直接返回 429、评论区一片空白。按文章分桶后，只有「同一个人
+/// 反复刷同一篇文章」才会被拦，正常读者几乎不可能撞上。
 static LIST_LIMIT: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
+
+/// 列表额度键：IP 桶号再和文章 id 混一次。用它自己的限速器，
+/// 与全站 `bucket_of` 的键空间互不影响。
+fn list_bucket(ip: IpAddr, post_id: &str) -> u64 {
+    let mut h = guard::bucket_of(ip) ^ 0xa076_1d64_78bd_642f;
+    for b in post_id.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
 
 fn list_limiter() -> &'static RateLimiter {
     LIST_LIMIT.get_or_init(|| {
@@ -120,7 +135,8 @@ pub async fn list(
     // 列表自带一档只读额度。全站 shield 现在只豁免提交，这里再收一道，
     // 免得一篇文章被脚本按秒刷。
     let ip = ip_of(&headers, addr.ip(), &st);
-    if let Err(secs) = list_limiter().check(guard::bucket_of(ip.parse().unwrap_or(std::net::IpAddr::from([0, 0, 0, 0])))) {
+    let ip_key = ip.parse().unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
+    if let Err(secs) = list_limiter().check(list_bucket(ip_key, &post_id)) {
         return json_response(StatusCode::TOO_MANY_REQUESTS, json!({"error": "rate", "retry_after": secs}));
     }
     if !st.data.load().settings.comments_enabled {
@@ -134,9 +150,12 @@ pub async fn list(
         }
     };
     comments.sort_by_key(|c| c.created_at);
-    let out: Vec<PublicComment> = comments
+    // 取**最新**的 300 条，再恢复正序。
+    // 以前这里是 `take(300)`：索引本身按时间升序，取头部等于永远只给
+    // 前 300 条，热门文章一过 300 条，新评论就再也进不了列表 ——
+    // 访客看到的是三年前的对话，写完的新评论像被吞了。
+    let out: Vec<PublicComment> = latest_n(comments, 300)
         .into_iter()
-        .take(300)
         .map(|c| PublicComment {
             id: c.id,
             author: c.author,
@@ -163,6 +182,16 @@ pub async fn list(
         );
     }
     res
+}
+
+/// 取最新的 `limit` 条，仍然按时间正序返回。
+///
+/// 入参必须已经按 `created_at` 升序排好（索引本身就是这个顺序）。
+/// 列表是「最新 300 条」，不是「前 300 条」—— 两者的差别只在热门文章
+/// 上暴露，正是那种文章最不该让新评论消失。
+fn latest_n(comments: Vec<Comment>, limit: usize) -> Vec<Comment> {
+    let skip = comments.len().saturating_sub(limit);
+    comments.into_iter().skip(skip).collect()
 }
 
 /// 外链只接受 http(s)，其余一律去掉，防止 `javascript:` 进 href。
@@ -368,3 +397,53 @@ pub fn public_links(st: &AppState) -> Vec<PublicLink> {
         .collect()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Comment;
+
+    fn comment(id: &str, ts: i64, post: &str) -> Comment {
+        Comment {
+            id: id.to_string(),
+            post_id: post.to_string(),
+            author: "a".to_string(),
+            website: String::new(),
+            content: format!("c{ts}"),
+            created_at: ts,
+            status: "approved".to_string(),
+            ip_masked: String::new(),
+        }
+    }
+
+    /// 热门文章超过上限时，留下的必须是**最新**的那批，且仍是正序。
+    #[test]
+    fn list_keeps_the_newest_comments() {
+        let all: Vec<Comment> = (0..305).map(|i| comment(&format!("c{i}"), i, "p1")).collect();
+        let kept = latest_n(all, 300);
+        assert_eq!(kept.len(), 300);
+        assert_eq!(kept.first().map(|c| c.created_at), Some(5));
+        assert_eq!(kept.last().map(|c| c.created_at), Some(304));
+        // 正序不受影响：前端依赖这个顺序追加 DOM
+        assert!(kept.windows(2).all(|w| w[0].created_at <= w[1].created_at));
+    }
+
+    /// 不足上限时一条都不能丢（尤其是只有零星几条的新站）。
+    #[test]
+    fn list_keeps_everything_below_the_cap() {
+        let all: Vec<Comment> = (0..3).map(|i| comment(&format!("c{i}"), i, "p1")).collect();
+        assert_eq!(latest_n(all, 300).len(), 3);
+        assert!(latest_n(Vec::new(), 300).is_empty());
+    }
+
+    /// 列表额度按 (IP, 文章) 分桶：同一篇文章同一来源继续共用计数，
+    /// 换一篇就是新桶 —— 否则 CGNAT 后面几十个读者会互相挤掉额度。
+    #[test]
+    fn list_bucket_separates_posts_and_sources() {
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let other: IpAddr = "203.0.113.10".parse().unwrap();
+        assert_eq!(list_bucket(ip, "post-a"), list_bucket(ip, "post-a"));
+        assert_ne!(list_bucket(ip, "post-a"), list_bucket(ip, "post-b"));
+        assert_ne!(list_bucket(ip, "post-a"), list_bucket(other, "post-a"));
+    }
+}

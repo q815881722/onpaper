@@ -19,6 +19,7 @@ start() { # $1=binary $2=data $3=unit [$4=cwd]
   systemd-run --unit="$3" --working-directory="$cwd" \
     --setenv=ONPAPER_ADDR=0.0.0.0:$PORT --setenv=ONPAPER_DATA="$2" \
     --setenv=ONPAPER_RATE_DYNAMIC=100000000 --setenv=ONPAPER_RATE_ASSETS=100000000 \
+    --setenv=ONPAPER_RATE_SEARCH=100000000 --setenv=ONPAPER_RATE_COMMENTS=100000000 \
     --setenv=RUST_LOG=onpaper=warn "$1" >/dev/null 2>&1
   for _ in $(seq 1 60); do curl -sf -o /dev/null "$B/" && return 0; sleep 0.2; done
   echo "启动失败: $3"; return 1

@@ -904,6 +904,12 @@ impl Assets {
         if dir.exists() {
             collect_assets(dir, dir, &mut map)?;
         }
+        // 版本号由内容算出来：改完 CSS/JS 不再需要手改模板里的 `?v=412`。
+        // 忘了改就是全站读者继续用旧样式（缓存一小时），排障时特别费时间。
+        let _ = ASSET_VER.set((
+            asset_version(&map, &["style.css", "app.js"]),
+            asset_version(&map, &["admin.css", "admin.js"]),
+        ));
         Ok(Self { map })
     }
 
@@ -913,6 +919,53 @@ impl Assets {
 
     pub fn count(&self) -> usize {
         self.map.len()
+    }
+}
+
+/// 静态资源版本号（内容哈希），供模板拼 `?v=`。
+///
+/// 两份：前台是 `style.css` + `app.js`，后台是 `admin.css` + `admin.js`。
+/// 分开是因为前后台的缓存周期与发布节奏不同，混在一起等于每次改后台
+/// 也把全站读者的样式缓存作废一次。
+static ASSET_VER: OnceLock<(String, String)> = OnceLock::new();
+
+/// FNV-1a。只要「内容变则值变」，不需要密码学性质。
+fn asset_version(map: &HashMap<String, Asset>, names: &[&str]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for name in names {
+        if let Some(asset) = map.get(*name) {
+            for b in asset.identity.iter() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
+    // 折成 8 位十六进制：URL 短，碰撞概率对「缓存失效」这个用途绰绰有余
+    format!("{:08x}", (h ^ (h >> 32)) as u32)
+}
+
+/// 取版本号；`admin` 为真时返回后台那份。未初始化时回落到 `1`，
+/// 保证模板（包括单测里直接构建的环境）永远拿得到可用的字符串。
+fn asset_ver(admin: bool) -> String {
+    match ASSET_VER.get() {
+        Some((public, admin_ver)) => {
+            if admin {
+                admin_ver.clone()
+            } else {
+                public.clone()
+            }
+        }
+        None => "1".to_string(),
+    }
+}
+
+/// 某个资源对应的版本号，用于判断 URL 里的 `?v=` 是不是当前内容。
+/// 非样式/脚本资源返回 `None`（它们不该被当成可长期缓存的目标）。
+pub fn asset_ver_for(path: &str) -> Option<String> {
+    match path {
+        "style.css" | "app.js" => Some(asset_ver(false)),
+        "admin.css" | "admin.js" => Some(asset_ver(true)),
+        _ => None,
     }
 }
 
@@ -1019,6 +1072,9 @@ fn build_env(dir: &PathBuf, lang: crate::i18n::Lang) -> Result<Environment<'stat
         })
         .collect();
     env.add_global("langs", langs);
+    // 静态资源版本：模板里 `?v={{ asset_ver }}`，改完 css/js 自动失效浏览器缓存
+    env.add_global("asset_ver", asset_ver(false));
+    env.add_global("admin_asset_ver", asset_ver(true));
     env.add_filter("striptags", |value: String| -> String {
         strip_tags(&value)
     });

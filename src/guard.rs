@@ -470,7 +470,7 @@ impl Shield {
     }
 }
 
-fn too_many(retry_after: u64, lang: crate::i18n::Lang) -> Response {
+pub(crate) fn too_many(retry_after: u64, lang: crate::i18n::Lang) -> Response {
     let title = crate::i18n::t(lang, "err.rate_title");
     let message = crate::i18n::t(lang, "err.rate_body").replace("{n}", &retry_after.to_string());
     // 这一段内联样式是有意为之：限速层在最外层，被拦下的请求不该再额外拉一个 CSS，

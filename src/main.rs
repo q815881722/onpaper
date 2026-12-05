@@ -344,14 +344,16 @@ async fn run() -> anyhow::Result<()> {
     if !templates_dir.exists() {
         tracing::error!("找不到模板目录: {}", templates_dir.display());
     }
+    // 资源必须**先**加载：模板环境一构建就把 `asset_ver` 烘进全局变量，
+    // 而预热会在启动时立刻构建默认语言那套环境。顺序反了的话，
+    // 最常用的那门语言的 `?v=` 永远是回落值 `1`，改完 CSS 也就永远不会失效。
+    let assets = render::Assets::load(&assets_dir)?;
     let env_handle = render::templates(&templates_dir)?;
     // 预热一次，尽早暴露模板语法错误
     let _ = env_handle
         .of(i18n::Lang::Zh)
         .get_template("index.html")
         .map(|t| t.source().len());
-
-    let assets = render::Assets::load(&assets_dir)?;
     let media_index = Arc::new(media::MediaIndex::load(&data_dir));
     // HTTPS 也可能由反向代理终止，此时 base_url 为空也要能给 Cookie 加 Secure
     let secure = env_flag("ONPAPER_SECURE") || is_https(&base_url);
@@ -441,17 +443,24 @@ async fn run() -> anyhow::Result<()> {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
             loop {
                 let data = state.data.load_full();
-                match backup::write_snapshot(&state.cfg.data_dir, &data, &state.media.list()) {
-                    Ok(name) => {
-                        tracing::info!("已生成每日快照 {name}");
-                        // 注释一直写着「保留最近 7 份」，但从来没真的清过 ——
-                        // 一年下来 365 个 JSON，小博客也能堆到几十 MB，
-                        // 而 /data 常常挂在小容量云盘上。prune 只删自己写的
-                        // backup-*.json，不会碰别的文件。
-                        backup::prune(&state.cfg.data_dir, 7);
+                // 每日快照也要离开 worker 线程：整站 JSON 序列化 + 落盘
+                // 在 2 核机器上能把整站堵住几秒。这条以前是「看似无害的
+                // 定时任务」里唯一还留在 async 上下文中的阻塞调用。
+                let st2 = state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    match backup::write_snapshot(&st2.cfg.data_dir, &data, &st2.media.list()) {
+                        Ok(name) => {
+                            tracing::info!("已生成每日快照 {name}");
+                            // 注释一直写着「保留最近 7 份」，但从来没真的清过 ——
+                            // 一年下来 365 个 JSON，小博客也能堆到几十 MB，
+                            // 而 /data 常常挂在小容量云盘上。prune 只删自己写的
+                            // backup-*.json，不会碰别的文件。
+                            backup::prune(&st2.cfg.data_dir, 7);
+                        }
+                        Err(err) => tracing::warn!("生成快照失败: {err:#}"),
                     }
-                    Err(err) => tracing::warn!("生成快照失败: {err:#}"),
-                }
+                })
+                .await;
                 tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
             }
         });

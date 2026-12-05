@@ -10,7 +10,7 @@
 <meta name="theme-color" content="#141311" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/style.css?v=412">
-<link rel="stylesheet" href="/assets/admin.css?v=419">
+<link rel="stylesheet" href="/assets/admin.css?v={{ admin_asset_ver }}">
 <script src="/assets/theme.js"></script>
 </head>
 <body class="admin-body" data-lang="{{ lang }}">
@@ -60,7 +60,7 @@
     {% block content %}{% endblock %}
   </div>
 </div>
-<script src="/assets/admin.js?v=419" defer></script>
+<script src="/assets/admin.js?v={{ admin_asset_ver }}" defer></script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

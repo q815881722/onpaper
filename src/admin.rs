@@ -1964,16 +1964,32 @@ pub async fn backup_snapshot(State(st): State<AppState>, headers: HeaderMap, For
         return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
     }
     let data = st.data.load_full();
-    match backup::write_snapshot(&st.cfg.data_dir, &data, &st.media.list()) {
-        Ok(name) => {
-            // 手动快照同样要限份数：用户连点几次就能把 /data 塞满，
-            // 而 /data 常常挂在小容量云盘上。定时任务那边的 prune 管不到这里。
-            backup::prune(&st.cfg.data_dir, 7);
-            Redirect::to(&format!("/admin/backup?ok=1&detail={}", urlencode(&format!("已创建快照 {name}"))))
-                .into_response()
+    // 写全站 JSON + 落盘是纯阻塞活。这里以前直接在 async handler 里同步调用：
+    // 默认 worker 数 = CPU 核数，2 核机器上一个手动快照就把两个 worker 全占住，
+    // 期间整站请求排队。定时任务那条反而套了 spawn_blocking，手动这条漏了。
+    let st2 = st.clone();
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let name = backup::write_snapshot(&st2.cfg.data_dir, &data, &st2.media.list())?;
+        // 手动快照同样要限份数：用户连点几次就能把 /data 塞满，
+        // 而 /data 常常挂在小容量云盘上。定时任务那边的 prune 管不到这里。
+        backup::prune(&st2.cfg.data_dir, 7);
+        Ok(name)
+    })
+    .await;
+    match result {
+        Ok(Ok(name)) => {
+            Redirect::to(&format!(
+                "/admin/backup?ok=1&detail={}",
+                urlencode(&format!("已创建快照 {name}"))
+            ))
+            .into_response()
+        }
+        Ok(Err(err)) => {
+            tracing::error!("创建快照失败: {err:#}");
+            Redirect::to(&format!("/admin/backup?error={}", urlencode("创建快照失败，请查看日志"))).into_response()
         }
         Err(err) => {
-            tracing::error!("创建快照失败: {err:#}");
+            tracing::error!("创建快照任务异常: {err:#}");
             Redirect::to(&format!("/admin/backup?error={}", urlencode("创建快照失败，请查看日志"))).into_response()
         }
     }
@@ -1992,10 +2008,17 @@ pub async fn backup_download(State(st): State<AppState>, Path(name): Path<String
 
 pub async fn backup_json(State(st): State<AppState>) -> Response {
     let data = st.data.load_full();
-    match backup::export_json(&data, &st.media.list()) {
-        Ok(bytes) => download(bytes, "application/json", "onpaper-backup.json"),
-        Err(err) => {
+    // 全站序列化到内存同样是阻塞活（几十 MB 正文），必须离开 worker 线程
+    let st2 = st.clone();
+    let result = tokio::task::spawn_blocking(move || backup::export_json(&data, &st2.media.list())).await;
+    match result {
+        Ok(Ok(bytes)) => download(bytes, "application/json", "onpaper-backup.json"),
+        Ok(Err(err)) => {
             tracing::error!("导出 JSON 失败: {err:#}");
+            render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "导出失败")
+        }
+        Err(err) => {
+            tracing::error!("导出 JSON 任务异常: {err:#}");
             render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "导出失败")
         }
     }
@@ -2003,10 +2026,18 @@ pub async fn backup_json(State(st): State<AppState>) -> Response {
 
 pub async fn backup_zip(State(st): State<AppState>) -> Response {
     let data = st.data.load_full();
-    match backup::export_zip(&data, &st.media.list()) {
-        Ok(bytes) => download(bytes, "application/zip", "onpaper-export.zip"),
-        Err(err) => {
+    // 最重的一条：读全部媒体文件 + 全站 deflate。同步跑在 handler 里，
+    // 一个 100MB 媒体的站能把 2 核完全堵死几十秒。
+    let st2 = st.clone();
+    let result = tokio::task::spawn_blocking(move || backup::export_zip(&data, &st2.media.list())).await;
+    match result {
+        Ok(Ok(bytes)) => download(bytes, "application/zip", "onpaper-export.zip"),
+        Ok(Err(err)) => {
             tracing::error!("导出 ZIP 失败: {err:#}");
+            render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "导出失败")
+        }
+        Err(err) => {
+            tracing::error!("导出 ZIP 任务异常: {err:#}");
             render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "导出失败")
         }
     }

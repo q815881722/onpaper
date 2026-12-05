@@ -13,6 +13,17 @@ type Counts = HashMap<Box<str>, Arc<AtomicU64>, FastHash>;
 /// 这里漏了一处。分片后不同文章的计数落在不同缓存行，互不干扰。
 const VIEW_SHARDS: usize = 16;
 
+/// 浏览量去重：同一访客对同一篇文章，两小时内只记一次。
+///
+/// 以前每次请求都 `bump`，刷新一次涨一次，作者自己也分不清真实阅读量。
+/// 去重放在一个定长槽表里（不是 HashMap）：热路径只有一次原子 `swap`，
+/// 没有锁、没有分配、没有全局单调写 —— 这三样都是以前踩过的坑。
+///
+/// 槽位按 key 散列直接定位，撞槽只会「少记一次」，不会记错文章。
+/// 键里带上时间窗编号，窗口一翻所有旧键自动失效，不需要清理线程。
+const DEDUP_WINDOW_SECS: u64 = 2 * 3600;
+const DEDUP_SLOTS: usize = 1 << 14;
+
 struct ViewShard {
     counts: ArcSwap<Counts>,
     write: Mutex<()>,
@@ -24,6 +35,8 @@ struct ViewShard {
 /// 也没有字符串分配；只有某篇文章第一次被访问时才走写路径。
 pub struct ViewCounter {
     shards: Box<[ViewShard]>,
+    /// 去重槽：16384 × 8B ≈ 128KB，固定占用，不随文章数增长
+    dedup: Box<[AtomicU64]>,
 }
 
 impl ViewCounter {
@@ -35,7 +48,8 @@ impl ViewCounter {
                 total: AtomicU64::new(0),
             })
             .collect();
-        Self { shards: shards.into_boxed_slice() }
+        let dedup: Vec<AtomicU64> = (0..DEDUP_SLOTS).map(|_| AtomicU64::new(0)).collect();
+        Self { shards: shards.into_boxed_slice(), dedup: dedup.into_boxed_slice() }
     }
 
     #[inline]
@@ -76,6 +90,36 @@ impl ViewCounter {
         let mut next = (**shard.counts.load()).clone();
         next.insert(id.into(), Arc::new(AtomicU64::new(1)));
         shard.counts.store(Arc::new(next));
+    }
+
+    /// 记录一次浏览，但同一访客在 `DEDUP_WINDOW_SECS` 内对同一篇只记一次。
+    ///
+    /// 返回是否真的记账，方便测试与观测。`visitor` 是调用方算好的
+    /// 64 位访客标识（IP + UA 的散列，不落盘）。
+    pub fn bump_visitor(&self, id: &str, visitor: u64, now: i64) -> bool {
+        let window = (now.max(0) as u64) / DEDUP_WINDOW_SECS;
+        // 窗口参与散列：窗口一翻，同一访客的键就变了，旧槽位自动作废，
+        // 不需要任何清理逻辑。
+        let mut tag = visitor ^ window.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for b in id.as_bytes() {
+            tag ^= *b as u64;
+            tag = tag.wrapping_mul(0x100_0000_01b3);
+        }
+        tag ^= tag >> 31;
+        if tag == 0 {
+            // 0 是「空槽」标记，不能让真实键落到 0
+            tag = 1;
+        }
+        let idx = (tag.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize & (DEDUP_SLOTS - 1);
+        let slot = &self.dedup[idx];
+        // 一次 swap 同时完成「读旧值 + 写新值」：并发同键请求里只有一个
+        // 拿到不同的旧值，其余都命中重复。比 load 再 store 严谨。
+        let previous = slot.swap(tag, Ordering::Relaxed);
+        if previous == tag {
+            return false;
+        }
+        self.bump(id);
+        true
     }
 
     pub fn total(&self) -> u64 {
@@ -191,6 +235,27 @@ mod tests {
         }
         c.settle(&[("b".to_string(), 2)]);
         assert_eq!(c.of("b"), 1);
+    }
+
+    /// 同一访客两小时内重复打开只记一次；换人、换文章、换时间窗都要算。
+    #[test]
+    fn visitor_dedup_counts_once_per_window() {
+        let c = ViewCounter::new();
+        let t = 1_700_000_000i64;
+        assert!(c.bump_visitor("p1", 42, t));
+        assert!(!c.bump_visitor("p1", 42, t + 10));
+        assert_eq!(c.of("p1"), 1);
+        // 另一个访客
+        assert!(c.bump_visitor("p1", 43, t + 20));
+        assert_eq!(c.of("p1"), 2);
+        // 同一访客看另一篇文章
+        assert!(c.bump_visitor("p2", 42, t + 30));
+        assert_eq!(c.of("p2"), 1);
+        // 跨出两小时窗口，再算一次
+        assert!(c.bump_visitor("p1", 42, t + 7200));
+        assert_eq!(c.of("p1"), 3);
+        // 总量与分篇之和一致：去重只影响增量，不影响已有计数
+        assert_eq!(c.total(), 4);
     }
 
     /// 快照里出现 0 不该影响任何东西（空增量不该进 CAS）。

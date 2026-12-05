@@ -1,7 +1,7 @@
 use std::io::SeekFrom;
 
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use minijinja::context;
@@ -356,7 +356,12 @@ fn page_url(st: &AppState, post: &Post, lang: crate::i18n::Lang) -> String {
     }
 }
 
-pub async fn post_detail(State(st): State<AppState>, headers: HeaderMap, Path(slug): Path<String>) -> Response {
+pub async fn post_detail(
+    State(st): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+) -> Response {
     let data = st.data.load();
     let lang = crate::i18n::from_headers(&headers, &data.settings.language);
     // 借用索引里的那篇，不复制。Post 带着全文正文，clone 一次就是几 MB 的拷贝；
@@ -368,9 +373,34 @@ pub async fn post_detail(State(st): State<AppState>, headers: HeaderMap, Path(sl
         Some(p) => p,
         None => return not_found(&st, &headers, lang),
     };
-    st.views.bump(&post.id);
+    // 浏览量按「访客 + 文章」两小时去重：刷新不再涨，但换个人看仍然算。
+    // 以前这里是无条件 `bump`，作者自己都没法判断真实阅读量。
+    st.views
+        .bump_visitor(&post.id, visitor_key(&headers, addr.ip(), &st), util::now_secs());
     let (key, build) = post_spec(&st, &data, post, lang);
     render::cached(&st, &key, &headers, build)
+}
+
+/// 访客标识：真实来源 IP + User-Agent 的 64 位散列。
+///
+/// 只在内存里参与去重槽位的键，不落盘、不进日志、不写 Cookie。
+/// 用 UA 是为了区分同一个 NAT 出口后面的不同设备，避免把一家人的
+/// 浏览都算成一次。
+fn visitor_key(headers: &HeaderMap, addr: std::net::IpAddr, st: &AppState) -> u64 {
+    let ip = crate::guard::real_ip(
+        headers,
+        std::net::SocketAddr::new(addr, 0),
+        st.cfg.trust_proxy,
+        st.cfg.trusted_hops,
+    );
+    let mut h = crate::guard::bucket_of(ip);
+    if let Some(ua) = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()) {
+        for b in ua.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    h
 }
 
 /// 单篇的实时浏览量。
@@ -518,8 +548,28 @@ pub async fn archive(State(st): State<AppState>, headers: HeaderMap) -> Response
 
 /* ----------------------------- 搜索 ----------------------------- */
 
+/// 搜索自带一档只读额度，与全站 600/min 分开算。
+///
+/// 全站额度对「全库正文线性扫描 + 整页渲染 + identity/brotli/gzip 三份编码」
+/// 太宽松：`?q=aaa1`、`aaa2`… 每次都是缓存 miss，256 条的 SearchCache
+/// 几秒就被垃圾词冲刷干净，同时还吃掉三份缓存内存。命中缓存后成本才低，
+/// 所以这里拦的是「制造 miss 的速度」。
+static SEARCH_LIMIT: std::sync::OnceLock<crate::guard::RateLimiter> = std::sync::OnceLock::new();
+
+fn search_limiter() -> &'static crate::guard::RateLimiter {
+    SEARCH_LIMIT.get_or_init(|| {
+        // 真人一分钟搜不了几次；脚本才是这条额度要拦的对象。
+        let limit = crate::env_or("ONPAPER_RATE_SEARCH", "30")
+            .trim()
+            .parse()
+            .unwrap_or(30);
+        crate::guard::RateLimiter::new(limit, std::time::Duration::from_secs(60))
+    })
+}
+
 pub async fn search(
     State(st): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<SearchQuery>,
 ) -> Response {
@@ -556,6 +606,19 @@ pub async fn search(
     // 只有真 miss 才移交（见 `render::cached` 的同一套做法）。
     if let Some(res) = st.search.get(&key, &headers) {
         return res;
+    }
+    // 额度只在 **miss** 时才查：命中缓存的搜索是一次预压缩字节的拷贝，
+    // 成本跟普通静态页差不多；真正会吃掉 2 核的是「新关键词全库扫描」。
+    // 放在这里也是压测结论：放在 hit 路径上要给 `real_ip` 再算一遍
+    // （中间件已经算过一次），/search 命中 QPS 掉 6%，超出 2 核噪声。
+    let ip = crate::guard::real_ip(
+        &headers,
+        std::net::SocketAddr::new(addr.ip(), 0),
+        st.cfg.trust_proxy,
+        st.cfg.trusted_hops,
+    );
+    if let Err(secs) = search_limiter().check(crate::guard::bucket_of(ip)) {
+        return crate::guard::too_many(secs, lang);
     }
     let built = tokio::task::block_in_place(|| {
         st.search.get_or_build(&key, &headers, || {
@@ -875,10 +938,13 @@ fn feed_body(st: &AppState) -> anyhow::Result<(String, i64, &'static str)> {
     let mut items = String::new();
     let limit = data.settings.feed_limit.clamp(0, 50);
     for post in data.posts.iter().take(limit) {
-        let (html, _) = markdown::render(&post.content);
-        let full = media::enhance(&html, &st.media);
         // 关掉全文时只留摘要，订阅器拿不到整站正文。
+        // 渲染必须放进分支里：以前无条件跑 `markdown::render` + `media::enhance`，
+        // 关掉全文的站每次重建 feed 都白算 50 篇正文（pulldown-cmark 全量解析
+        // 加图片重写），结果算完直接丢掉。
         let encoded = if data.settings.feed_full_text {
+            let (html, _) = markdown::render(&post.content);
+            let full = media::enhance(&html, &st.media);
             format!("<content:encoded><![CDATA[{}]]></content:encoded>", full.replace("]]>", "]]&gt;"))
         } else {
             String::new()
@@ -1087,11 +1153,31 @@ fn file_missing(headers: &HeaderMap) -> Response {
     render::error_page_lang(StatusCode::NOT_FOUND, lang, crate::i18n::t(lang, "err.file_missing"))
 }
 
-pub async fn asset(State(st): State<AppState>, headers: HeaderMap, Path(path): Path<String>) -> Response {
+pub async fn asset(
+    State(st): State<AppState>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+) -> Response {
     match st.assets.get(&path) {
-        Some(asset) => asset.respond(&headers, false),
+        Some(asset) => asset.respond(&headers, asset_immutable(&uri, &path)),
         None => file_missing(&headers),
     }
+}
+
+/// URL 里的 `?v=` 正好等于当前内容哈希时，这个地址的内容以后不会再变，
+/// 可以给一年 `immutable`（省掉每次的 304 往返）。版本号不匹配的
+/// （旧页面、手写参数、无参数）继续按一小时走，避免把过期副本钉在浏览器里。
+fn asset_immutable(uri: &axum::http::Uri, path: &str) -> bool {
+    let Some(expected) = render::asset_ver_for(path) else {
+        return false;
+    };
+    let Some(query) = uri.query() else {
+        return false;
+    };
+    query
+        .split('&')
+        .any(|kv| matches!(kv.strip_prefix("v="), Some(v) if v == expected))
 }
 
 /// 上传文件：支持 Range 请求（视频拖动进度条必需）、ETag 协商与流式输出
