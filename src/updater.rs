@@ -256,13 +256,39 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 原子替换目录：新的 `staged` 上位到 `live`，旧的 `live` 归档进 `saved`。
+/// 移动目录：优先 `rename`，失败时退化成「复制 + 删除」。
+///
+/// `rename` 只在**同一文件系统内**成立，否则内核直接返回 `EXDEV`（errno 18）。
+/// 这个站点自己踩过两种场景：
+/// ① `/data` 单独挂盘，旧目录挪进 data 时 EXDEV；
+/// ② Docker 部署（`/app/templates` 在镜像下层 + overlayfs），
+///    连 `templates` → `.templates.old` 这种同目录改名都会 EXDEV ——
+///    用户点「安装更新」后只会看到「替换 templates 失败」，什么都装不上。
+/// 所以这里不能再把 rename 当唯一路径：失败就复制一份过去，再删原目录。
+fn move_dir(from: &Path, to: &Path) -> Result<()> {
+    if let Err(rename_err) = std::fs::rename(from, to) {
+        copy_dir(from, to).with_context(|| {
+            format!(
+                "复制目录 {} → {} 失败（rename 也失败：{rename_err}）",
+                from.display(),
+                to.display()
+            )
+        })?;
+        std::fs::remove_dir_all(from)
+            .with_context(|| format!("删除旧目录 {} 失败", from.display()))?;
+        tracing::warn!("目录 rename 失败（{rename_err}），已改用复制方式移动");
+    }
+    Ok(())
+}
+
+/// 替换目录：新的 `staged` 上位到 `live`，旧的 `live` 归档进 `saved`。
 ///
 /// 以前旧目录先被 rename 到 `data/.updates/backup/templates-swap`，
 /// 再让 staged 上位。这条链有两个隐患，真实环境里踩到过「替换 templates 失败」：
 /// ① 旧目录挪进 data 目录，data 单独挂盘时 rename 直接 EXDEV；
 /// ② 最后一步「归档」失败会让整体报错，可其实新目录已经装好了。
-/// 现在旧目录只在 live 旁边改名（必然同文件系统），归档失败只记日志。
+/// 现在旧目录只在 live 旁边改名，归档失败只记日志；
+/// 所有移动都走 `move_dir`，跨设备 / overlayfs 下自动退回复制。
 fn swap_dir(staged: &Path, live: &Path, saved: &Path) -> Result<()> {
     let name = live
         .file_name()
@@ -272,38 +298,24 @@ fn swap_dir(staged: &Path, live: &Path, saved: &Path) -> Result<()> {
     let _ = std::fs::remove_dir_all(&tmp);
 
     if live.exists() {
-        std::fs::rename(live, &tmp).with_context(|| {
-            format!("无法移开旧 {name} 目录（被占用或权限不足）")
-        })?;
+        move_dir(live, &tmp)
+            .with_context(|| format!("无法移开旧 {name} 目录（被占用或权限不足）"))?;
     }
 
-    if let Err(err) = std::fs::rename(staged, live) {
-        // 跨设备时 rename 必然失败，退回「复制 + 删除」仍然能装好
-        match copy_dir(staged, live) {
-            Ok(()) => {
-                let _ = std::fs::remove_dir_all(staged);
-                tracing::warn!("{name} 目录 rename 失败（{err}），已改用复制方式安装");
-            }
-            Err(copy_err) => {
-                // 不能把站点停在「没有 templates」的状态：先清半成品再还原旧目录
-                let _ = std::fs::remove_dir_all(live);
-                if tmp.exists() {
-                    let _ = std::fs::rename(&tmp, live);
-                }
-                return Err(copy_err)
-                    .with_context(|| format!("替换 {name} 失败（rename 也失败：{err}）"));
-            }
+    if let Err(err) = move_dir(staged, live) {
+        // 不能把站点停在「没有 templates」的状态：先清半成品再还原旧目录
+        let _ = std::fs::remove_dir_all(live);
+        if tmp.exists() {
+            let _ = move_dir(&tmp, live);
         }
+        return Err(err).with_context(|| format!("替换 {name} 失败"));
     }
 
     // 归档旧目录只影响回滚，不该让安装失败。
     let _ = std::fs::remove_dir_all(saved);
     if tmp.exists() {
-        if std::fs::rename(&tmp, saved).is_err() {
-            if let Err(err) = copy_dir(&tmp, saved) {
-                tracing::warn!("归档旧 {name} 目录失败，回滚副本可能不完整: {err:#}");
-            }
-            let _ = std::fs::remove_dir_all(&tmp);
+        if let Err(err) = move_dir(&tmp, saved) {
+            tracing::warn!("归档旧 {name} 目录失败，回滚副本可能不完整: {err:#}");
         }
     }
     Ok(())
@@ -611,6 +623,27 @@ mod tests {
 
         let no_version = zip_write(&[("templates/index.html".to_string(), b"x".to_vec())]).unwrap();
         assert!(stage(&root, &no_version).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_dir_falls_back_to_copy_when_rename_fails() {
+        let root = std::env::temp_dir().join(format!("onpaper-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let from = root.join("from");
+        let to = root.join("to");
+        std::fs::create_dir_all(from.join("sub")).unwrap();
+        std::fs::write(from.join("a.txt"), "new").unwrap();
+        std::fs::write(from.join("sub/b.txt"), "deep").unwrap();
+        // 目标是个非空目录 → rename 必然失败，正好走「复制 + 删除」分支
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join("keep.txt"), "old").unwrap();
+
+        move_dir(&from, &to).unwrap();
+        assert!(!from.exists(), "源目录必须被删掉，否则 .templates.old 会一直留在站点根");
+        assert_eq!(std::fs::read_to_string(to.join("a.txt")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(to.join("sub/b.txt")).unwrap(), "deep");
 
         let _ = std::fs::remove_dir_all(&root);
     }

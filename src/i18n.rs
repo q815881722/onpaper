@@ -573,6 +573,7 @@ const TABLE: &[(&'static str, Entry)] = &[
     ("comments.required", ("请填写称呼和内容。", "Please fill in your name and comment.")),
     ("comments.hint", ("评论以纯文本显示，需要经过审核。", "Comments are plain text and moderated.")),
     ("comments.hp", ("请勿填写此字段", "Leave this field empty")),
+    ("comments.more", ("加载更早的评论", "Load earlier comments")),
     ("nav.links", ("友链", "Links")),
     ("links.title", ("友情链接", "Links")),
     ("links.desc", ("一些值得常去的地方。", "A few places worth visiting.")),

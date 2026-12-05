@@ -12,7 +12,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -117,12 +117,23 @@ pub struct PublicComment {
     pub date_text: String,
 }
 
-/// 前台读取：只返回已审核评论，按时间正序。
+/// 一页的条数。热门文章再多也只是「多翻一页」，不再一刀切。
+const PAGE_SIZE: usize = 300;
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    /// 游标：`<created_at>.<id>`，来自上一页最早那条。缺省 = 最新一页。
+    #[serde(default)]
+    pub before: Option<String>,
+}
+
+/// 前台读取：只返回已审核评论，按时间正序，支持往前翻页。
 pub async fn list(
     State(st): State<AppState>,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Path(post_id): Path<String>,
+    Query(q): Query<ListQuery>,
 ) -> Response {
     let lang = crate::i18n::from_headers(&headers, &st.data.load().settings.language);
     // 只允许真实存在的已发布文章，避免拿评论接口枚举任意 id
@@ -140,21 +151,33 @@ pub async fn list(
         return json_response(StatusCode::TOO_MANY_REQUESTS, json!({"error": "rate", "retry_after": secs}));
     }
     if !st.data.load().settings.comments_enabled {
-        return json_response(StatusCode::OK, json!({"enabled": false, "comments": []}));
+        return json_response(
+            StatusCode::OK,
+            json!({"enabled": false, "comments": [], "has_more": false}),
+        );
     }
-    let mut comments = match st.store.comments_for_post(&post_id) {
-        Ok(all) => all.into_iter().filter(|c| c.is_approved()).collect::<Vec<_>>(),
+    // 倒序 range 直接取这一页，不再把整篇评论读出来再截断。
+    let page = match st
+        .store
+        .comments_page(&post_id, q.before.as_deref().and_then(parse_cursor), PAGE_SIZE, true)
+    {
+        Ok(p) => p,
         Err(err) => {
             tracing::error!("读取评论失败: {err:#}");
             return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "internal"}));
         }
     };
-    comments.sort_by_key(|c| c.created_at);
-    // 取**最新**的 300 条，再恢复正序。
-    // 以前这里是 `take(300)`：索引本身按时间升序，取头部等于永远只给
-    // 前 300 条，热门文章一过 300 条，新评论就再也进不了列表 ——
-    // 访客看到的是三年前的对话，写完的新评论像被吞了。
-    let out: Vec<PublicComment> = latest_n(comments, 300)
+    // 下一页的游标 = 本页最早那条（严格早于它）。用 (时间, id) 而不是只给时间，
+    // 同一秒里的两条评论才不会在翻页边界上重复或漏掉。
+    let next = if page.has_more {
+        page.comments
+            .first()
+            .map(|c| format!("{}.{}", c.created_at, c.id))
+    } else {
+        None
+    };
+    let out: Vec<PublicComment> = page
+        .comments
         .into_iter()
         .map(|c| PublicComment {
             id: c.id,
@@ -166,7 +189,13 @@ pub async fn list(
         .collect();
     let mut res = json_response(
         StatusCode::OK,
-        json!({"enabled": true, "moderation": st.data.load().settings.comments_moderation, "comments": out}),
+        json!({
+            "enabled": true,
+            "moderation": st.data.load().settings.comments_moderation,
+            "comments": out,
+            "has_more": page.has_more,
+            "next": next,
+        }),
     );
     // 游客没有会话，双提交 CSRF 需要一个可读令牌。加载评论列表时顺带下发，
     // 不写进文章页缓存（那个响应对所有访客共享，烘一个令牌等于没保护）。
@@ -184,14 +213,16 @@ pub async fn list(
     res
 }
 
-/// 取最新的 `limit` 条，仍然按时间正序返回。
-///
-/// 入参必须已经按 `created_at` 升序排好（索引本身就是这个顺序）。
-/// 列表是「最新 300 条」，不是「前 300 条」—— 两者的差别只在热门文章
-/// 上暴露，正是那种文章最不该让新评论消失。
-fn latest_n(comments: Vec<Comment>, limit: usize) -> Vec<Comment> {
-    let skip = comments.len().saturating_sub(limit);
-    comments.into_iter().skip(skip).collect()
+/// 解析游标：`<created_at>.<id>`。解析不出来就当「没有游标」＝最新一页，
+/// 不要把一次手改坏的 URL 变成 400。
+fn parse_cursor(raw: &str) -> Option<(&str, i64)> {
+    let (ts, id) = raw.split_once('.')?;
+    let ts = ts.parse::<i64>().ok()?;
+    // id 是十六进制串：只认字母数字，把 `1.2.3` 这种真实存在的垃圾挡在外面
+    if ts < 0 || id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some((id, ts))
 }
 
 /// 外链只接受 http(s)，其余一律去掉，防止 `javascript:` 进 href。
@@ -401,39 +432,19 @@ pub fn public_links(st: &AppState) -> Vec<PublicLink> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Comment;
 
-    fn comment(id: &str, ts: i64, post: &str) -> Comment {
-        Comment {
-            id: id.to_string(),
-            post_id: post.to_string(),
-            author: "a".to_string(),
-            website: String::new(),
-            content: format!("c{ts}"),
-            created_at: ts,
-            status: "approved".to_string(),
-            ip_masked: String::new(),
+    /// 游标格式是 `<created_at>.<id>`；手改坏的游标不能变成 400，
+    /// 一律当成「没有游标」回到最新一页。
+    #[test]
+    fn cursor_round_trips_and_rejects_garbage() {
+        let cursor = format!("{}.{}", 1_700_000_000i64, "1796325306c9e8ea45ea0e3db0");
+        let (id, ts) = parse_cursor(&cursor).unwrap();
+        assert_eq!(ts, 1_700_000_000);
+        assert_eq!(id, "1796325306c9e8ea45ea0e3db0");
+
+        for bad in ["", "abc", "1700000000", "1700000000.", ".abc", "-1.abc", "1.2.3"] {
+            assert!(parse_cursor(bad).is_none(), "不该接受 {bad:?}");
         }
-    }
-
-    /// 热门文章超过上限时，留下的必须是**最新**的那批，且仍是正序。
-    #[test]
-    fn list_keeps_the_newest_comments() {
-        let all: Vec<Comment> = (0..305).map(|i| comment(&format!("c{i}"), i, "p1")).collect();
-        let kept = latest_n(all, 300);
-        assert_eq!(kept.len(), 300);
-        assert_eq!(kept.first().map(|c| c.created_at), Some(5));
-        assert_eq!(kept.last().map(|c| c.created_at), Some(304));
-        // 正序不受影响：前端依赖这个顺序追加 DOM
-        assert!(kept.windows(2).all(|w| w[0].created_at <= w[1].created_at));
-    }
-
-    /// 不足上限时一条都不能丢（尤其是只有零星几条的新站）。
-    #[test]
-    fn list_keeps_everything_below_the_cap() {
-        let all: Vec<Comment> = (0..3).map(|i| comment(&format!("c{i}"), i, "p1")).collect();
-        assert_eq!(latest_n(all, 300).len(), 3);
-        assert!(latest_n(Vec::new(), 300).is_empty());
     }
 
     /// 列表额度按 (IP, 文章) 分桶：同一篇文章同一来源继续共用计数，

@@ -41,6 +41,12 @@ fn comment_index_prefix(post_id: &str) -> String {
     format!("{post_id}\u{1f}")
 }
 
+/// 一页评论（正序）。`has_more` 表示还有更早的，可以继续翻。
+pub struct CommentPage {
+    pub comments: Vec<Comment>,
+    pub has_more: bool,
+}
+
 pub struct Store {
     db: Database,
     pub dir: PathBuf,
@@ -502,13 +508,35 @@ impl Store {
 
     /// 一篇文章的评论，按时间升序。走 post_id 前缀索引，只反序列化这篇文章的几行；
     /// 命中路径（每篇文章页都会拉一次）不再是「全表扫 + 全量反序列化」。
-    pub fn comments_for_post(&self, post_id: &str) -> Result<Vec<Comment>> {
+    /// 读一篇文章的一页评论，返回 **正序**（旧 → 新），供前台直接渲染。
+    ///
+    /// - `before = None`：最新的一页；
+    /// - `before = Some((id, ts))`：严格早于这条评论的一页（游标分页）。
+    /// - `approved_only`：只算已审核；分页时按「已审核的条数」计，不能先取
+    ///   300 条再过滤，否则待审核的会占掉名额、页面莫名其妙变短。
+    ///
+    /// 键是 `{post_id}\x1f{ts:020}\x1f{id}`，天然按时间排好，所以直接从
+    /// 高位倒着取 `limit` 条就够了 —— 以前是把这篇的**全部**评论都反序列化
+    /// 出来再 `skip(len-300)`，单篇攒到几千条时每个请求都在做几千次 JSON 解析。
+    pub fn comments_page(
+        &self,
+        post_id: &str,
+        before: Option<(&str, i64)>,
+        limit: usize,
+        approved_only: bool,
+    ) -> Result<CommentPage> {
         let start = comment_index_prefix(post_id);
+        // 上界：`\u{7f}` 比任何数字都大，又不会跨到下一篇（分隔符 0x1f 在后面）。
+        let end = match before {
+            Some((id, ts)) => comment_index_key(post_id, ts, id), // 区间是左闭右开
+            None => format!("{start}\u{7f}"),
+        };
         let txn = self.db.begin_read()?;
         let index = txn.open_table(COMMENT_INDEX)?;
         let comments = txn.open_table(COMMENTS)?;
-        let mut out = Vec::new();
-        for item in index.range(start.as_str()..)? {
+        let mut out: Vec<Comment> = Vec::with_capacity(limit.min(64));
+        let mut has_more = false;
+        for item in index.range(start.as_str()..end.as_str())?.rev() {
             let (key, _) = item?;
             let full = key.value();
             if !full.starts_with(start.as_str()) {
@@ -520,11 +548,19 @@ impl Store {
             };
             if let Some(raw) = comments.get(id)? {
                 if let Ok(c) = serde_json::from_slice::<Comment>(raw.value()) {
+                    if approved_only && !c.is_approved() {
+                        continue;
+                    }
+                    if out.len() == limit {
+                        has_more = true;
+                        break;
+                    }
                     out.push(c);
                 }
             }
         }
-        Ok(out)
+        out.reverse();
+        Ok(CommentPage { comments: out, has_more })
     }
 
     pub fn delete_comment(&self, id: &str) -> Result<bool> {
@@ -1037,20 +1073,66 @@ mod tests {
         store.put_comment(&mk("c4", "p10", 400)).unwrap();
 
         let p1: Vec<String> = store
-            .comments_for_post("p1")
+            .comments_page("p1", None, usize::MAX, false)
             .unwrap()
+            .comments
             .into_iter()
             .map(|c| c.id)
             .collect();
         assert_eq!(p1, vec!["c2".to_string(), "c1".to_string()], "应按时间升序且只含本篇");
-        assert_eq!(store.comments_for_post("p10").unwrap().len(), 1);
-        assert_eq!(store.comments_for_post("p2").unwrap().len(), 1);
+        assert_eq!(store.comments_page("p10", None, usize::MAX, false).unwrap().comments.len(), 1);
+        assert_eq!(store.comments_page("p2", None, usize::MAX, false).unwrap().comments.len(), 1);
 
         assert!(store.delete_comment("c1").unwrap());
-        assert_eq!(store.comments_for_post("p1").unwrap().len(), 1);
+        assert_eq!(store.comments_page("p1", None, usize::MAX, false).unwrap().comments.len(), 1);
         // 主表和索引都不能残留
         assert!(store.get_comment("c1").unwrap().is_none());
         assert!(store.all_comments().unwrap().len() == 3);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 分页：第一页是**最新**的 N 条且正序，游标从本页最早那条继续往前翻，
+    /// 待审核的不占名额，最后一页 `has_more = false`。
+    #[test]
+    fn comments_page_returns_the_newest_slice_and_pages_backwards() {
+        let (store, dir) = temp_store("comments-page");
+        let mk = |id: &str, ts: i64, status: &str| crate::model::Comment {
+            id: id.to_string(),
+            post_id: "p1".to_string(),
+            author: "游客".to_string(),
+            website: String::new(),
+            content: format!("评论 {id}"),
+            created_at: ts,
+            status: status.to_string(),
+            ip_masked: String::new(),
+        };
+        for i in 0..305i64 {
+            store.put_comment(&mk(&format!("c{i}"), i, "approved")).unwrap();
+        }
+        // 待审核的一条夹在最新处：名单里不该出现，也不能占掉 300 的名额
+        store.put_comment(&mk("pend", 999, "pending")).unwrap();
+
+        let first = store.comments_page("p1", None, 300, true).unwrap();
+        assert_eq!(first.comments.len(), 300, "热门文章要给最新的 300 条");
+        assert!(first.has_more, "还有 5 条更早的，要能继续翻");
+        assert_eq!(first.comments.first().map(|c| c.created_at), Some(5));
+        assert_eq!(first.comments.last().map(|c| c.created_at), Some(304));
+        assert!(
+            first.comments.windows(2).all(|w| w[0].created_at <= w[1].created_at),
+            "必须保持正序，前端依赖这个顺序追加 DOM"
+        );
+        assert!(!first.comments.iter().any(|c| c.id == "pend"));
+
+        let oldest = first.comments.first().unwrap();
+        let second = store
+            .comments_page("p1", Some((&oldest.id, oldest.created_at)), 300, true)
+            .unwrap();
+        assert_eq!(second.comments.len(), 5);
+        assert!(!second.has_more);
+        assert_eq!(second.comments.first().map(|c| c.created_at), Some(0));
+        assert_eq!(second.comments.last().map(|c| c.created_at), Some(4));
 
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
@@ -1090,12 +1172,12 @@ mod tests {
                 meta.remove(META_COMMENT_INDEX).unwrap();
             }
             txn.commit().unwrap();
-            assert!(store.comments_for_post("p1").unwrap().is_empty(), "还没回填不该查到");
+            assert!(store.comments_page("p1", None, usize::MAX, false).unwrap().comments.is_empty(), "还没回填不该查到");
             drop(store);
         }
         // 再次打开：Store::open 应该把索引补齐
         let store = Store::open(&dir).expect("重新打开数据库失败");
-        let got = store.comments_for_post("p1").unwrap();
+        let got = store.comments_page("p1", None, usize::MAX, false).unwrap().comments;
         assert_eq!(got.len(), 1, "老评论没有回填进索引");
         assert_eq!(got[0].id, "c1");
 

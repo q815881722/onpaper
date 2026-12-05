@@ -19,7 +19,9 @@ const VIEW_SHARDS: usize = 16;
 /// 去重放在一个定长槽表里（不是 HashMap）：热路径只有一次原子 `swap`，
 /// 没有锁、没有分配、没有全局单调写 —— 这三样都是以前踩过的坑。
 ///
-/// 槽位按 key 散列直接定位，撞槽只会「少记一次」，不会记错文章。
+/// 槽位按 key 散列定位到组，组内两格。两格都被同奇偶的第三个键占掉时
+/// 会「多记一次」而不是少记 —— 16384 槽下概率极低，但方向要写对，
+/// 免得后面调参数的人按少的假设去放宽。
 /// 键里带上时间窗编号，窗口一翻所有旧键自动失效，不需要清理线程。
 const DEDUP_WINDOW_SECS: u64 = 2 * 3600;
 const DEDUP_SLOTS: usize = 1 << 14;
@@ -111,11 +113,19 @@ impl ViewCounter {
             tag = 1;
         }
         let idx = (tag.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize & (DEDUP_SLOTS - 1);
-        let slot = &self.dedup[idx];
-        // 一次 swap 同时完成「读旧值 + 写新值」：并发同键请求里只有一个
-        // 拿到不同的旧值，其余都命中重复。比 load 再 store 严谨。
-        let previous = slot.swap(tag, Ordering::Relaxed);
-        if previous == tag {
+        // 两路组相联：每个组两个槽，A、B 撞到同一组时各占一个，A 再回来
+        // 仍能命中。只用一个槽的话，A 被 B 挤掉后再来会被**多记一次**
+        // （swap 只留一个 tag，认不出「刚才那个是我」）。
+        let base = idx & !1;
+        let a = &self.dedup[base];
+        let b = &self.dedup[base | 1];
+        if a.load(Ordering::Relaxed) == tag || b.load(Ordering::Relaxed) == tag {
+            return false;
+        }
+        // 写入自己那一格：一次 swap 同时完成「读旧值 + 写新值」，
+        // 并发同键请求里只有一个拿到不同的旧值，其余都命中重复。
+        let slot = if tag & 1 == 0 { a } else { b };
+        if slot.swap(tag, Ordering::Relaxed) == tag {
             return false;
         }
         self.bump(id);

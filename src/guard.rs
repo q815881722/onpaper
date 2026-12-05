@@ -28,6 +28,14 @@ use crate::AppState;
 
 /* --------------------------- 客户端地址 --------------------------- */
 
+/// 中间件算出来的真实客户端地址，放进 request extensions 供下游复用。
+///
+/// 解析 XFF 要拆字符串 + 解析 IP，不是免费的：`/search` 上重复算一次
+/// 就让命中 QPS 掉了 6%，而文章页的请求量比搜索高一个量级。
+/// 中间件本来就为限速算过一遍，直接传给 handler 就行。
+#[derive(Clone, Copy, Debug)]
+pub struct RealIp(pub IpAddr);
+
 /// 取真实客户端 IP。只有显式开启 `ONPAPER_TRUST_PROXY` 时才信任转发头，
 /// 否则任何人都能用伪造的 X-Forwarded-For 绕过所有限流。
 ///
@@ -526,7 +534,11 @@ fn rate_exempt(method: &axum::http::Method, path: &str) -> bool {
 }
 
 /// 全站限速中间件。静态资源单独一档，命中缓存后成本极低，不该跟动态页共用额度。
-pub async fn shield_middleware(State(st): State<AppState>, req: Request, next: Next) -> Response {
+pub async fn shield_middleware(
+    State(st): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -535,7 +547,6 @@ pub async fn shield_middleware(State(st): State<AppState>, req: Request, next: N
     let ip = real_ip(req.headers(), peer, st.cfg.trust_proxy, st.cfg.trusted_hops);
     let key = bucket_of(ip);
     let exempt = rate_exempt(req.method(), req.uri().path());
-    let path = req.uri().path();
     // 健康检查给监控用，不能被限速挡住。
     // /views/{id} 是每篇文章附带的第二个请求：只读一个计数、不落盘、
     // 响应十几字节，跟页面共用额度等于把可浏览篇数直接砍半（600/min
@@ -543,17 +554,30 @@ pub async fn shield_middleware(State(st): State<AppState>, req: Request, next: N
     if exempt {
         return next.run(req).await;
     }
-    let limiter = if path.starts_with("/assets/") || path.starts_with("/uploads/") {
-        &st.shield.assets
-    } else {
-        &st.shield.dynamic
+    // 文章页的访客去重键要用这个 IP，再解析一遍 XFF 纯属白花。
+    // 只在 /post/ 上插：其它路径不消费它，每条请求一次 extension 分配
+    // 属于「命中路径新增工作」，宁可不要。
+    //
+    // 这里三处都用 `req.uri().path()` 现取，不把 `&str` 存下来：
+    // 存下来就借住了 `req`，后面 `extensions_mut()` 拿不到可变借用
+    // （编译器会报 E0505），改成 `to_owned()` 又变成每请求一次分配。
+    if req.uri().path().starts_with("/post/") {
+        req.extensions_mut().insert(RealIp(ip));
+    }
+    let limiter = {
+        let path = req.uri().path();
+        if path.starts_with("/assets/") || path.starts_with("/uploads/") {
+            &st.shield.assets
+        } else {
+            &st.shield.dynamic
+        }
     };
     if let Err(retry_after) = limiter.check(key) {
         st.shield.suspicious.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(
             target: "security",
             ip = %ip,
-            path = %path,
+            path = %req.uri().path(),
             retry_after,
             "请求被限速"
         );

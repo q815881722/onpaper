@@ -2348,6 +2348,29 @@ html.is-locked body {
   font-size: 0.9rem;
 }
 
+/* 「加载更早」：贴在列表最上面，不抢正文的视觉重量 */
+.comments-more {
+  align-self: center;
+  padding: 7px 18px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--glass-quiet);
+  box-shadow: var(--shadow-xs);
+  color: var(--ink-2, #55504a);
+  font: inherit;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.comments-more:hover:not(:disabled) {
+  color: var(--accent, #5b7c6b);
+}
+
+.comments-more:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .comment-item {
   padding: 14px 16px;
   border-radius: 10px;

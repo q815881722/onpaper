@@ -320,7 +320,8 @@
       success: commentsRoot.getAttribute('data-success') || '',
       error: commentsRoot.getAttribute('data-error') || '',
       rate: commentsRoot.getAttribute('data-rate') || '',
-      required: commentsRoot.getAttribute('data-required') || ''
+      required: commentsRoot.getAttribute('data-required') || '',
+      more: commentsRoot.getAttribute('data-more') || ''
     };
     var list = document.getElementById('comments-list');
     var form = document.getElementById('comment-form');
@@ -334,7 +335,7 @@
     }
 
     // 只写入 textContent；链接href只允许 http(s)，服务端也做了同样校验
-    function appendComment(c) {
+    function buildComment(c) {
       var item = document.createElement('article');
       item.className = 'comment-item';
       var head = document.createElement('div');
@@ -359,25 +360,71 @@
       body.textContent = c.content; // 纯文本，标签不会被执行
       item.appendChild(head);
       item.appendChild(body);
-      list.appendChild(item);
+      return item;
     }
 
-    fetch('/api/comments/' + encodeURIComponent(postId), {
-      headers: { Accept: 'application/json' },
-      credentials: 'same-origin'
-    })
-      .then(function (res) { return res.ok ? res.json() : null; })
-      .then(function (data) {
-        if (!data || !data.comments || !data.comments.length) {
-          var p = document.createElement('p');
-          p.className = 'comments-empty';
-          p.textContent = C.empty;
-          list.appendChild(p);
-          return;
-        }
-        data.comments.forEach(appendComment);
-      })
-      .catch(function () { /* 评论加载失败不影响正文阅读 */ });
+    function appendComment(c) {
+      list.appendChild(buildComment(c));
+    }
+
+    var moreBtn = null;
+    var nextCursor = null;
+
+    // 「加载更早」：服务端每页给 300 条 + 下一页游标，翻页只读自己那一段。
+    function setMore(cursor) {
+      nextCursor = cursor || null;
+      if (!nextCursor) {
+        if (moreBtn) { list.removeChild(moreBtn); moreBtn = null; }
+        return;
+      }
+      if (moreBtn) return;
+      moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'comments-more';
+      moreBtn.textContent = C.more;
+      moreBtn.addEventListener('click', function () {
+        if (!nextCursor) return;
+        moreBtn.disabled = true;
+        load(nextCursor, true);
+      });
+      list.insertBefore(moreBtn, list.firstChild);
+    }
+
+    function load(cursor, prepend) {
+      var url = '/api/comments/' + encodeURIComponent(postId) +
+        (cursor ? '?before=' + encodeURIComponent(cursor) : '');
+      fetch(url, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+        .then(function (res) { return res.ok ? res.json() : null; })
+        .then(function (data) {
+          if (moreBtn) moreBtn.disabled = false;
+          if (!data) return;
+          var items = (data.comments || []);
+          if (!items.length) {
+            if (prepend) { setMore(null); return; }
+            var p = list.querySelector('.comments-empty') || document.createElement('p');
+            p.className = 'comments-empty';
+            p.textContent = C.empty;
+            if (!p.parentNode) list.appendChild(p);
+            return;
+          }
+          // 更早的插到第一条评论前面；按钮永远留在最上面
+          var first = list.querySelector('.comment-item');
+          items.forEach(function (c) {
+            var el = buildComment(c);
+            if (prepend && first) list.insertBefore(el, first);
+            else list.appendChild(el);
+          });
+          var empty = list.querySelector('.comments-empty');
+          if (empty) empty.parentNode.removeChild(empty);
+          setMore(data.next);
+        })
+        .catch(function () {
+          if (moreBtn) moreBtn.disabled = false;
+          /* 评论加载失败不影响正文阅读 */
+        });
+    }
+
+    load(null, false);
 
     if (form) {
       form.addEventListener('submit', function (e) {

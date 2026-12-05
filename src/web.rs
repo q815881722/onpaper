@@ -1,7 +1,7 @@
 use std::io::SeekFrom;
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use minijinja::context;
@@ -358,7 +358,7 @@ fn page_url(st: &AppState, post: &Post, lang: crate::i18n::Lang) -> String {
 
 pub async fn post_detail(
     State(st): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    Extension(real): Extension<crate::guard::RealIp>,
     headers: HeaderMap,
     Path(slug): Path<String>,
 ) -> Response {
@@ -376,7 +376,7 @@ pub async fn post_detail(
     // 浏览量按「访客 + 文章」两小时去重：刷新不再涨，但换个人看仍然算。
     // 以前这里是无条件 `bump`，作者自己都没法判断真实阅读量。
     st.views
-        .bump_visitor(&post.id, visitor_key(&headers, addr.ip(), &st), util::now_secs());
+        .bump_visitor(&post.id, visitor_key(&headers, real.0), util::now_secs());
     let (key, build) = post_spec(&st, &data, post, lang);
     render::cached(&st, &key, &headers, build)
 }
@@ -386,13 +386,7 @@ pub async fn post_detail(
 /// 只在内存里参与去重槽位的键，不落盘、不进日志、不写 Cookie。
 /// 用 UA 是为了区分同一个 NAT 出口后面的不同设备，避免把一家人的
 /// 浏览都算成一次。
-fn visitor_key(headers: &HeaderMap, addr: std::net::IpAddr, st: &AppState) -> u64 {
-    let ip = crate::guard::real_ip(
-        headers,
-        std::net::SocketAddr::new(addr, 0),
-        st.cfg.trust_proxy,
-        st.cfg.trusted_hops,
-    );
+fn visitor_key(headers: &HeaderMap, ip: std::net::IpAddr) -> u64 {
     let mut h = crate::guard::bucket_of(ip);
     if let Some(ua) = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()) {
         for b in ua.as_bytes() {
