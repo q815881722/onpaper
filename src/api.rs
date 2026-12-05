@@ -97,6 +97,16 @@ fn rate_limited(seconds: u64) -> Response {
     res
 }
 
+/// 卡片里对外的直达路径。独立页面在 `/p/{slug}`，文章在 `/post/{slug}`；
+/// 以前这里一律拼 `/post/`，所以 API 搜到「关于」这类页面时给出的链接是 404。
+fn card_url(post: &Post) -> String {
+    if post.is_page() {
+        format!("/p/{}", post.slug)
+    } else {
+        format!("/post/{}", post.slug)
+    }
+}
+
 fn card(post: &Post, data: &SiteData) -> serde_json::Value {
     // 字数用建索引时算好的，别在请求里对全文重跑一次 Markdown 剥离。
     let metrics = data.metrics_of(&post.id);
@@ -109,7 +119,7 @@ fn card(post: &Post, data: &SiteData) -> serde_json::Value {
         "published_at": post.sort_ts(),
         "updated_at": post.updated_at,
         "views": post.views,
-        "url": format!("/post/{}", post.slug),
+        "url": card_url(post),
         "word_count": metrics.chars,
         "reading_minutes": metrics.minutes,
     })
@@ -252,7 +262,18 @@ pub async fn search(
     let end = start.saturating_add(10).min(total);
     let items: Vec<_> = hits[start..end]
         .iter()
-        .filter_map(|d| data.post_by_slug(&d.slug).map(|p| card(p, &data)))
+        // 按文档自己的类型取：文章和页面可能撞 slug，光用 slug 查会取错那一条。
+        .filter_map(|d| {
+            let p = if d.path.starts_with("/p/") {
+                data.live_page_by_slug(&d.slug)
+            } else {
+                data.live_post_by_slug(&d.slug)
+            }?;
+            let mut v = card(p, &data);
+            // 链接以搜索结果自己的路径为准，跟 `/search` 页面完全一致。
+            v["url"] = json!(d.path);
+            Some(v)
+        })
         .collect();
     json(StatusCode::OK, json!({"query": keyword, "total": total, "results": items}))
 }
@@ -261,4 +282,36 @@ pub async fn search(
 pub async fn links(State(st): State<AppState>) -> Response {
     let links = crate::comments::public_links(&st);
     json(StatusCode::OK, json!({"links": links}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{KIND_PAGE, KIND_POST};
+
+    fn sample(slug: &str, kind: &str) -> Post {
+        Post {
+            id: "1".into(),
+            slug: slug.into(),
+            title: "标题".into(),
+            excerpt: String::new(),
+            content: String::new(),
+            tags: Vec::new(),
+            status: "published".into(),
+            kind: kind.into(),
+            created_at: 1,
+            updated_at: 1,
+            published_at: 1,
+            views: 0,
+            lead: String::new(),
+        }
+    }
+
+    /// API 里页面的链接必须是 `/p/`：以前一律拼 `/post/`，
+    /// 搜到「关于」点进去就是 404。
+    #[test]
+    fn cards_link_pages_and_posts_to_their_own_routes() {
+        assert_eq!(card_url(&sample("about", KIND_PAGE)), "/p/about");
+        assert_eq!(card_url(&sample("hello", KIND_POST)), "/post/hello");
+    }
 }

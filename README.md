@@ -358,6 +358,9 @@ cargo build --release
 | `ONPAPER_SECURE` | 自动 | 设为 1 时给 Cookie 加 `Secure`、响应加 HSTS。HTTPS 在反向代理上终止、`ONPAPER_BASE_URL` 又是空的时候需要显式打开 |
 | `ONPAPER_RATE_DYNAMIC` | `600` | 每 IP 每分钟动态请求上限（本机压测时可临时调高） |
 | `ONPAPER_RATE_ASSETS` | `2400` | 每 IP 每分钟静态/媒体请求上限（视频拖动会连发 Range） |
+| `ONPAPER_RATE_SEARCH` | `30` | 每 IP 每分钟搜索上限，网页 `/search` 与 `/api/v1/search` 共用同一份计数（只在缓存未命中时计） |
+| `ONPAPER_RATE_COMMENTS` | `120` | 每 (IP, 文章) 每分钟评论列表上限 |
+| `ONPAPER_RATE_COMMENTS_SUBMIT` | `5` | 每 IP 每 10 分钟评论提交上限；跑端到端翻页测试时才需要调大 |
 | `RUST_LOG` | `onpaper=info` | 日志级别；安全事件用 `target: "security"`，可单独过滤 |
 
 ### 后台程序更新（设置 → 程序更新）
@@ -608,7 +611,7 @@ IMPORT_HOST=你的域名 IMPORT_PASS=后台密码 python tools/test_import.py
 # 前端指标：CLS / LCP / 长任务 / 交互延迟（--mobile --throttle 走 4× CPU + 1.6 Mbps）
 python tools/perf.py --path=/ --mobile --throttle
 
-cargo test --release                            # 129 个单元测试（XSS / 跳转 / ZIP / 备份 / 识别 / 压缩协商 / 词表与模板用词 / singleflight / XFF / 会话编解码 / 搜索缓存 / 限速与分桶 / 评论索引与分页 / 目录与程序替换 / 更新包验签 / 浏览量去重 / 结构化数据）
+cargo test --release                            # 130 个单元测试（XSS / 跳转 / ZIP / 备份 / 识别 / 压缩协商 / 词表与模板用词 / singleflight / XFF / 会话编解码 / 搜索缓存 / 限速与分桶 / 评论索引与分页 / 目录与程序替换 / 更新包验签 / 浏览量去重 / 结构化数据）
 ```
 
 > 爆破与限速测试会消耗来源 IP 的计数额度，跑完重启一次服务即可清空内存中的计数。

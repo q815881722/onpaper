@@ -25,10 +25,18 @@ use crate::{security, AppState};
 
 /// 评论提交限速：每 IP 10 分钟最多 5 条。与全站 shield 分开，
 /// 避免调大评论额度时把整站限流一起放松。
+/// 额度可用 `ONPAPER_RATE_COMMENTS_SUBMIT` 覆盖（默认仍是 5/10 分钟）：
+/// 端到端测试要造几百条评论时只能靠它，否则脚本自己先被限速拦住。
 static SUBMIT_LIMIT: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
 
 fn submit_limiter() -> &'static RateLimiter {
-    SUBMIT_LIMIT.get_or_init(|| RateLimiter::new(5, Duration::from_secs(600)))
+    SUBMIT_LIMIT.get_or_init(|| {
+        let limit = crate::env_or("ONPAPER_RATE_COMMENTS_SUBMIT", "5")
+            .trim()
+            .parse()
+            .unwrap_or(5);
+        RateLimiter::new(limit, Duration::from_secs(600))
+    })
 }
 
 /// 评论列表限流：每 (IP, 文章) 每分钟 120 次，分片与全站额度独立。
