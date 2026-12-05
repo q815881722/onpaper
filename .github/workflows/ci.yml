@@ -50,7 +50,10 @@ jobs:
           curl -fsS -o /dev/null -w "订阅 %{http_code}\n" http://127.0.0.1:18099/feed.xml
 
       - name: 打后台更新包（构建产物，不含源码）
-        run: python3 tools/make_update_zip.py --binary ./target/release/onpaper
+        # 这里只能出**未签名**包：签名私钥只在发布者机器上，不进 GitHub。
+        # 这个制品只用来检查包结构，永远不挂 Release；
+        # 真正给用户装的官方包由维护者本地 `make_update_zip.py` 签名后上传。
+        run: python3 tools/make_update_zip.py --binary ./target/release/onpaper --unsigned
 
       - name: 上传更新包制品
         uses: actions/upload-artifact@v4
@@ -238,12 +241,8 @@ jobs:
           gh release upload "$TAG" "$ASSET" --clobber
           echo "下载地址：${{ github.server_url }}/${{ github.repository }}/releases/download/${TAG}/${ASSET}"
 
-          # 后台「检查新版本 / 下载官方更新包」依赖这个附件名：
-          # updater::check_release 只认 onpaper-update-*.zip。
-          UPDATE_ZIP=$(find update-bundle -name 'onpaper-update-*.zip' -type f | head -n 1)
-          if [ -n "$UPDATE_ZIP" ]; then
-            gh release upload "$TAG" "$UPDATE_ZIP" --clobber
-            echo "更新包附件：$(basename "$UPDATE_ZIP")"
-          else
-            echo "::warning::没有找到更新包，后台自动下载将不可用"
-          fi
+          # 后台「检查新版本」只认 `onpaper-update-*.zip`，而服务端强制验签。
+          # CI 没有签名私钥（故意不放），所以这里**不上传**更新包：
+          # 官方包由维护者本地签名后 `gh release upload` 挂到同一个 tag。
+          # 万一忘了挂，后台只会提示「没有可安装的更新包附件」，
+          # 而不是装一个验不过的包。

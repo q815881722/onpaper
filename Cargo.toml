@@ -1,6 +1,6 @@
 [package]
 name = "onpaper"
-version = "0.4.21"
+version = "0.4.22"
 edition = "2021"
 description = "纸上 · 高性能 Rust 博客引擎"
 
@@ -16,6 +16,10 @@ minijinja = { version = "2", features = ["loader", "json"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 argon2 = "0.5"
 rand = "0.8"
+# 更新包签名校验：Ed25519 验签 + 清单里的逐文件 sha256。
+# 只在冷路径（后台安装更新）用到，命中路径不碰。
+ed25519-dalek = "2"
+sha2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "ansi"] }

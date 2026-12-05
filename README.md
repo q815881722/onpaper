@@ -350,6 +350,7 @@ cargo build --release
 | `ONPAPER_AUTO_RESTART` | 关闭 | 后台安装更新后优雅退出，交给 systemd / Docker 的重启策略拉起新版本 |
 | `ONPAPER_RESTART_CMD` | 空 | 兜底的自定义重启 shell 命令，与 AUTO_RESTART 二选一 |
 | `ONPAPER_UPDATE_REPO` | `q815881722/onpaper` | 后台「检查新版本」读取的 GitHub 仓库 |
+| `ONPAPER_UPDATE_ALLOW_UNSIGNED` | 关闭 | 允许安装未签名更新包。只给自建构建用；公网部署不要开 |
 | `ONPAPER_WORKERS` | CPU 核心数 | tokio 工作线程数 |
 | `ONPAPER_TIMING` | 关闭 | 设为 1 时在响应头返回 `Server-Timing`（默认关闭，省掉每请求的浮点格式化） |
 | `ONPAPER_TRUST_PROXY` | 关闭 | 信任 `X-Forwarded-For`，仅在反向代理后面才开 |
@@ -367,6 +368,16 @@ cargo build --release
 cargo build --release
 python3 tools/make_update_zip.py --binary ./target/release/onpaper
 ```
+
+**更新包必须带签名。** 后台自更新是这个程序里唯一「不碰服务器也能拿到 root」
+的入口——只要有人能把 Release 附件换成自己的二进制，一次自动更新就是远程命令执行。
+所以包里带 `MANIFEST`（逐文件 sha256）与 `MANIFEST.sig`（对清单的 Ed25519 签名），
+公钥编译在二进制里（`src/updater.rs` 的 `UPDATE_PUBKEY_HEX`），私钥只在发布者机器上
+（`~/.onpaper/update.key`）。服务端先验签、再逐文件比对哈希，任何一项不符直接拒绝，
+连解包都不会发生。
+
+自建构建没有官方私钥时，打包加 `--unsigned`，并在启动环境里设
+`ONPAPER_UPDATE_ALLOW_UNSIGNED=1` 显式放行（默认关）。
 
 只接受 `VERSION` / 二进制 / `templates/**` / `assets/**` 的 zip：不执行包内代码、
 不覆盖 `data/`（文章、数据库、会话）。安装前自动备份，可一键回滚；装完优雅退出，
@@ -597,7 +608,7 @@ IMPORT_HOST=你的域名 IMPORT_PASS=后台密码 python tools/test_import.py
 # 前端指标：CLS / LCP / 长任务 / 交互延迟（--mobile --throttle 走 4× CPU + 1.6 Mbps）
 python tools/perf.py --path=/ --mobile --throttle
 
-cargo test --release                            # 123 个单元测试（XSS / 跳转 / ZIP / 备份 / 识别 / 压缩协商 / 词表 / singleflight / XFF / 会话编解码 / 搜索缓存 / 限速与分桶 / 评论索引与分页 / 目录与程序替换 / 浏览量去重 / 结构化数据）
+cargo test --release                            # 129 个单元测试（XSS / 跳转 / ZIP / 备份 / 识别 / 压缩协商 / 词表与模板用词 / singleflight / XFF / 会话编解码 / 搜索缓存 / 限速与分桶 / 评论索引与分页 / 目录与程序替换 / 更新包验签 / 浏览量去重 / 结构化数据）
 ```
 
 > 爆破与限速测试会消耗来源 IP 的计数额度，跑完重启一次服务即可清空内存中的计数。

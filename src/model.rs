@@ -410,6 +410,9 @@ pub struct SiteData {
     /// 正文统计（字数/阅读分钟），与 `by_id` 同键
     pub metrics: std::collections::HashMap<String, Metrics>,
     pub tags: Vec<TagRef>,
+    /// 小写标签 → `posts` 下标（升序）。公开 API 的标签过滤直接查这张表，
+    /// 不必每请求给每篇文章的每个标签做一次 `to_lowercase()` 分配。
+    pub tag_index: std::collections::HashMap<String, Vec<u32>>,
     pub search: Vec<SearchDoc>,
     pub versions: u64,
     /// 最近一篇定时文章的到期时间（0 = 没有待发的）
@@ -550,6 +553,7 @@ mod tests {
             by_id: Default::default(),
             metrics: Default::default(),
             tags: Vec::new(),
+            tag_index: Default::default(),
             search: Vec::new(),
             versions: 0,
             next_due: 0,

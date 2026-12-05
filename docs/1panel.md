@@ -217,6 +217,12 @@ python3 tools/make_update_zip.py --binary ./target/release/onpaper
 任意命令执行）。跨系统安装要选对平台的二进制：Linux 服务器用 Linux 编译的
 `onpaper`，Windows 用 `onpaper.exe`。
 
+**包必须签名。** 后台自更新是唯一「不碰服务器也能拿到 root」的入口，所以
+`make_update_zip.py` 会用 `~/.onpaper/update.key` 给包内 `MANIFEST`（逐文件
+sha256）签 Ed25519 签名，服务端用编译进二进制的公钥验签、再逐文件比对哈希，
+不符直接拒绝（连解包都不做）。自建构建没有这把私钥时加 `--unsigned`，并在
+启动环境里设 `ONPAPER_UPDATE_ALLOW_UNSIGNED=1` 显式放行。
+
 > 容器自更新替换的是当前容器内的文件；如果之后**重建容器 / 换镜像**，
 > 会被镜像里的版本覆盖，那时请走方式一或方式二。
 

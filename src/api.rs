@@ -3,8 +3,8 @@
 //!
 //! 全部走内存索引 `SiteData`，不碰页面缓存、不影响命中路径。
 
-use axum::extract::{Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
@@ -72,6 +72,31 @@ fn json(status: StatusCode, value: serde_json::Value) -> Response {
     res
 }
 
+/// 搜索额度用尽：JSON 而不是限速中间件那张 HTML 页，
+/// 前端 `fetch` 才能把 `retry_after` 读出来。
+fn rate_limited(seconds: u64) -> Response {
+    let mut res = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({"error": "rate limited", "retry_after": seconds})),
+    )
+        .into_response();
+    let h = res.headers_mut();
+    let retry = HeaderValue::from_str(&seconds.to_string())
+        .unwrap_or_else(|_| HeaderValue::from_static("30"));
+    h.insert(header::RETRY_AFTER, retry);
+    // 被限速的响应不能被任何一层缓存留住
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("retry-after"),
+    );
+    res
+}
+
 fn card(post: &Post, data: &SiteData) -> serde_json::Value {
     // 字数用建索引时算好的，别在请求里对全文重跑一次 Markdown 剥离。
     let metrics = data.metrics_of(&post.id);
@@ -100,12 +125,29 @@ pub async fn posts(State(st): State<AppState>, Query(q): Query<ListQuery>) -> Re
     // 而且只含「已发布且定时已到」的文章：过滤不会打乱顺序，
     // 以前每请求还做一次 N log N 排序纯属白烧。
     let start = (page - 1).saturating_mul(per);
-    let filtered = data
-        .posts
-        .iter()
-        .filter(|p| tag.is_empty() || p.tags.iter().any(|t| t.to_lowercase() == tag));
-    let total = if tag.is_empty() { data.posts.len() } else { filtered.clone().count() };
-    let items: Vec<_> = filtered.skip(start).take(per).map(|p| card(p, &data)).collect();
+
+    // 标签过滤走建索引时算好的 `tag_index`：
+    // 以前是每篇文章的每个标签现场 `to_lowercase()` 分配 + 全表 count 再扫一遍，
+    // 现在一次哈希查表拿到「命中哪些文章、一共几篇」，翻页只碰那一页。
+    let (total, items): (usize, Vec<serde_json::Value>) = if tag.is_empty() {
+        (
+            data.posts.len(),
+            data.posts.iter().skip(start).take(per).map(|p| card(p, &data)).collect(),
+        )
+    } else {
+        match data.tag_index.get(&tag) {
+            Some(list) => (
+                list.len(),
+                list.iter()
+                    .skip(start)
+                    .take(per)
+                    .filter_map(|i| data.posts.get(*i as usize))
+                    .map(|p| card(p, &data))
+                    .collect(),
+            ),
+            None => (0, Vec::new()),
+        }
+    };
     let end = start.saturating_add(items.len());
     json(
         StatusCode::OK,
@@ -166,10 +208,32 @@ pub async fn tags(State(st): State<AppState>) -> Response {
 }
 
 /// GET /api/v1/search?q=关键词
-pub async fn search(State(st): State<AppState>, Query(q): Query<SearchQuery>) -> Response {
-    let keyword = q.q.trim();
-    if keyword.is_empty() || keyword.chars().count() > 80 {
+pub async fn search(
+    State(st): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<SearchQuery>,
+) -> Response {
+    // 关键词长度与 HTML 版 `/search` 用同一条策略：截断到 64 个字符，
+    // 而不是「80 字符才拒」——两处口径不一致，脚本只要多打几个字就能
+    // 让这里比网页多扫一部分正文。
+    let keyword: String = q.q.chars().take(64).collect();
+    let keyword = keyword.trim();
+    if keyword.is_empty() {
         return json(StatusCode::BAD_REQUEST, json!({"error": "invalid query"}));
+    }
+    // 这条接口和 HTML 的 /search 做的是同一件事：全库 haystack 子串扫描 +
+    // 排序。只在网页那侧限流等于换个前缀就能继续打，额度还翻 20 倍
+    // （全站 600/min vs 搜索 30/min）。共用同一个限速器实例，
+    // 所以同一个访客在两边共用一份 30/min 的计数。
+    let ip = crate::guard::real_ip(
+        &headers,
+        std::net::SocketAddr::new(addr.ip(), 0),
+        st.cfg.trust_proxy,
+        st.cfg.trusted_hops,
+    );
+    if let Err(secs) = crate::web::search_limiter().check(crate::guard::bucket_of(ip)) {
+        return rate_limited(secs);
     }
     let data = st.data.load();
     let lower = keyword.to_lowercase();

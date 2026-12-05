@@ -695,9 +695,25 @@ pub fn load_site(store: &Store) -> Result<SiteData> {
     }
 
     let mut counts: HashMap<String, u64> = HashMap::new();
-    for post in &posts {
+    // 标签 → posts 里的下标（升序，与 `posts` 的展示顺序一致）。
+    //
+    // `/api/v1/posts?tag=` 以前每请求对每篇文章的每个标签现场 `to_lowercase()`
+    // 分配一个 String，500 篇 × 3 个标签就是每请求 1500 次分配；紧接着还要
+    // `filtered.clone().count()` 把全表再扫一遍算 total。改成建索引时算好，
+    // 过滤变成一次哈希查表，total 直接是列表长度，翻页只碰那一页。
+    let mut tag_index: HashMap<String, Vec<u32>> = HashMap::new();
+    for (i, post) in posts.iter().enumerate() {
         for tag in &post.tags {
+            let key = tag.trim().to_lowercase();
+            if key.is_empty() {
+                continue;
+            }
             *counts.entry(tag.clone()).or_insert(0) += 1;
+            let list = tag_index.entry(key).or_default();
+            // 同一篇里重复写同一个标签时不要放进两个下标
+            if list.last() != Some(&(i as u32)) {
+                list.push(i as u32);
+            }
         }
     }
     let mut tags: Vec<TagRef> = counts
@@ -735,6 +751,7 @@ pub fn load_site(store: &Store) -> Result<SiteData> {
         by_id,
         metrics,
         tags,
+        tag_index,
         search,
         versions: now as u64,
         next_due,

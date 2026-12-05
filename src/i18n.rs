@@ -713,6 +713,94 @@ mod tests {
         assert_eq!(t(Lang::Ja, "no.such.key"), "⋯");
     }
 
+    /// 收集 `dir` 下所有模板文件（`.html`）。
+    fn templates(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                templates(&path, out);
+            } else if path.extension().is_some_and(|e| e == "html") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// 从模板源码里抠出所有 `t('xxx')` / `t("xxx")` 的键。
+    fn template_keys(text: &str) -> Vec<String> {
+        let mut keys = Vec::new();
+        for marker in ["t('", "t(\""] {
+            let quote = marker.as_bytes()[2] as char;
+            let mut from = 0;
+            while let Some(pos) = text[from..].find(marker) {
+                let start = from + pos + marker.len();
+                let Some(len) = text[start..].find(quote) else { break };
+                let key = &text[start..start + len];
+                if !key.is_empty() {
+                    keys.push(key.to_string());
+                }
+                from = start + len;
+            }
+        }
+        keys
+    }
+
+    /// 模板用到的每一个键都必须真的在文案表里。
+    ///
+    /// `t()` 找不到键时会安静地回落到 `⋯`，于是页面上一排「⋯」而 CI 全绿：
+    /// 这类漏词只能靠这条测试守住（曾经就漏过 `comments.more`，
+    /// 八个语言的按钮全成了省略号）。
+    #[test]
+    fn every_key_used_by_templates_exists() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+        let mut files = Vec::new();
+        templates(&root, &mut files);
+        assert!(!files.is_empty(), "没找到任何模板：{}", root.display());
+
+        let mut missing = Vec::new();
+        let mut seen = 0usize;
+        for path in &files {
+            let Ok(text) = std::fs::read_to_string(path) else { continue };
+            for key in template_keys(&text) {
+                seen += 1;
+                if !map().contains_key(key.as_str()) {
+                    let name = path.strip_prefix(&root).unwrap_or(path).display().to_string();
+                    missing.push(format!("{name}: {key}"));
+                }
+            }
+        }
+        assert!(seen > 0, "模板里一个 t(...) 都没有？解析逻辑可能坏了");
+        assert!(missing.is_empty(), "模板用了文案表里没有的键：{missing:?}");
+    }
+
+    /// 补充语言的表必须覆盖模板用到的全部**前台**键——否则那六门语言的按钮又会变「⋯」。
+    /// 后台（admin.*）不要求：那是站长自己看的，缺词回落英文。
+    #[test]
+    fn every_language_covers_every_template_key() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+        let mut files = Vec::new();
+        templates(&root, &mut files);
+        let mut keys = Vec::new();
+        for path in &files {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                keys.extend(template_keys(&text));
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        keys.retain(|k| !k.starts_with("admin."));
+        let mut missing = Vec::new();
+        for lang in [Lang::Ja, Lang::Ko, Lang::Es, Lang::Fr, Lang::De, Lang::Ru] {
+            let table = extra(lang).expect("补充语言表缺失");
+            for key in &keys {
+                if !table.contains_key(key.as_str()) {
+                    missing.push(format!("{:?}: {key}", lang));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "补充语言缺词：{missing:?}");
+    }
+
     #[test]
     fn language_tags_are_recognised() {
         assert_eq!(Lang::from_code("zh-CN"), Some(Lang::Zh));

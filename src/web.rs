@@ -550,7 +550,10 @@ pub async fn archive(State(st): State<AppState>, headers: HeaderMap) -> Response
 /// 所以这里拦的是「制造 miss 的速度」。
 static SEARCH_LIMIT: std::sync::OnceLock<crate::guard::RateLimiter> = std::sync::OnceLock::new();
 
-fn search_limiter() -> &'static crate::guard::RateLimiter {
+/// HTML 的 `/search` 与 JSON 的 `/api/v1/search` 共用这一个实例，
+/// 所以同一个访客在两边共用同一份计数——分开建两个限速器等于给脚本
+/// 双倍额度，换个 URL 前缀就能绕开。
+pub(crate) fn search_limiter() -> &'static crate::guard::RateLimiter {
     SEARCH_LIMIT.get_or_init(|| {
         // 真人一分钟搜不了几次；脚本才是这条额度要拦的对象。
         let limit = crate::env_or("ONPAPER_RATE_SEARCH", "30")
