@@ -321,6 +321,33 @@ fn swap_dir(staged: &Path, live: &Path, saved: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 把更新包里的程序文件装到 `exe` 的位置。
+///
+/// 直接 `rename` 只在同一文件系统内成立。Docker 部署（`/app/onpaper` 在镜像层、
+/// 更新包解在 data 卷）会拿到 EXDEV，原先的退路是直接 `copy` 到目标 —— 可目标
+/// 正在被这个进程执行，Linux 对运行中的可执行文件 `open(O_WRONLY)` 一律
+/// `ETXTBSY`，于是「模板换好了、程序没换成」，重启后还是旧版本。
+///
+/// 正确顺序：先复制到**目标同目录**的临时文件（同文件系统 → rename 必然成立），
+/// 再 rename 覆盖。Linux 上覆盖运行中的可执行文件是原子的，旧 inode 继续服务。
+fn install_binary(new_exe: &Path, exe: &Path) -> Result<()> {
+    if std::fs::rename(new_exe, exe).is_ok() {
+        return Ok(());
+    }
+    let dir = exe.parent().context("程序路径没有父目录")?;
+    let tmp = dir.join(format!(".onpaper.new-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::copy(new_exe, &tmp)
+        .with_context(|| format!("复制新程序到 {} 失败", tmp.display()))?;
+    ensure_executable(&tmp)?;
+    if let Err(err) = std::fs::rename(&tmp, exe) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("把新程序改名到 {} 失败", exe.display()));
+    }
+    let _ = std::fs::remove_file(new_exe);
+    Ok(())
+}
+
 /// 安装暂存包。成功后写 `needs-restart` 标记。
 pub fn install(data_dir: &Path) -> Result<BundleInfo> {
     let root = data_dir.join(UPDATE_DIR);
@@ -353,11 +380,7 @@ pub fn install(data_dir: &Path) -> Result<BundleInfo> {
         std::fs::rename(&new_exe, staging.join("replace-me.exe"))?;
         std::fs::write(root.join("replace-on-start"), native_binary())?;
     } else {
-        // Linux 上 rename 覆盖正在运行的 exe 是原子的：旧 inode 继续服务，
-        // 重启后自然切到新文件。
-        std::fs::rename(&new_exe, &exe)
-            .or_else(|_| std::fs::copy(&new_exe, &exe).map(|_| ()))
-            .context("替换程序文件失败")?;
+        install_binary(&new_exe, &exe).context("替换程序文件失败")?;
         ensure_executable(&exe)?;
     }
 
@@ -623,6 +646,33 @@ mod tests {
 
         let no_version = zip_write(&[("templates/index.html".to_string(), b"x".to_vec())]).unwrap();
         assert!(stage(&root, &no_version).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 同一文件系统里直接 rename 就够；临时文件不能留在程序目录。
+    #[test]
+    fn install_binary_replaces_the_program_file() {
+        let root = std::env::temp_dir().join(format!("onpaper-install-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let exe = root.join("onpaper");
+        let staged = root.join("staging/onpaper");
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"old").unwrap();
+        std::fs::write(&staged, b"new").unwrap();
+
+        install_binary(&staged, &exe).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        assert!(!staged.exists());
+        // 不留 .onpaper.new-* 残骸
+        let leftovers: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(".onpaper.new-"))
+            .collect();
+        assert!(leftovers.is_empty(), "残留临时文件: {leftovers:?}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

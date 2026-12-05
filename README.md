@@ -597,7 +597,7 @@ IMPORT_HOST=你的域名 IMPORT_PASS=后台密码 python tools/test_import.py
 # 前端指标：CLS / LCP / 长任务 / 交互延迟（--mobile --throttle 走 4× CPU + 1.6 Mbps）
 python tools/perf.py --path=/ --mobile --throttle
 
-cargo test --release                            # 122 个单元测试（XSS / 跳转 / ZIP / 备份 / 识别 / 压缩协商 / 词表 / singleflight / XFF / 会话编解码 / 搜索缓存 / 限速与分桶 / 评论索引与分页 / 目录替换 / 浏览量去重 / 结构化数据）
+cargo test --release                            # 123 个单元测试（XSS / 跳转 / ZIP / 备份 / 识别 / 压缩协商 / 词表 / singleflight / XFF / 会话编解码 / 搜索缓存 / 限速与分桶 / 评论索引与分页 / 目录与程序替换 / 浏览量去重 / 结构化数据）
 ```
 
 > 爆破与限速测试会消耗来源 IP 的计数额度，跑完重启一次服务即可清空内存中的计数。
