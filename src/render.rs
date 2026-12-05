@@ -819,6 +819,17 @@ impl SearchCache {
 
 /* ---------------------------- 静态资源 ---------------------------- */
 
+/// 值得预压缩的资源类型：文本、脚本、样式、JSON、SVG、XML。
+/// 图片 / 字体 / 音视频已经是压缩格式，再套一层只会白占内存。
+fn is_compressible(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || mime.ends_with("json")
+        || mime.ends_with("javascript")
+        || mime.ends_with("xml")
+        || mime.ends_with("svg+xml")
+        || mime.ends_with("ld+json")
+}
+
 pub struct Asset {
     pub mime: String,
     pub etag: String,
@@ -834,7 +845,10 @@ pub struct Asset {
 impl Asset {
     fn new(data: Vec<u8>, mime: String) -> Self {
         let identity = Bytes::from(data);
-        let compressed = identity.len() >= 512;
+        // 只压真的能被压小的类型。图标、图片本身就是压缩格式，
+        // 对它们同时留 brotli + gzip 两份副本，等于把 4.6 MB 的资源
+        // 撑成 13 MB 常驻内存，压缩比还接近 1:1。
+        let compressed = identity.len() >= 512 && is_compressible(&mime);
         let (br, gzip) = if compressed {
             (Bytes::from(brotli_compress(&identity)), Bytes::from(gzip_compress(&identity)))
         } else {
@@ -1545,6 +1559,20 @@ mod tests {
     /// 旧实现是全局 Mutex + 在 256 个词里线性找 key + 队列搬动，
     /// 新实现是 16 分片无锁读。32 线程并发读，两边各跑两轮取最好。
     #[test]
+    /// 图片/字体不预压缩：它们已经是压缩格式，留两份副本只是白占内存。
+    #[test]
+    fn only_text_like_assets_are_precompressed() {
+        assert!(super::is_compressible("text/css; charset=utf-8"));
+        assert!(super::is_compressible("application/javascript"));
+        assert!(super::is_compressible("application/json"));
+        assert!(super::is_compressible("image/svg+xml"));
+        assert!(!super::is_compressible("image/png"));
+        assert!(!super::is_compressible("image/jpeg"));
+        assert!(!super::is_compressible("image/webp"));
+        assert!(!super::is_compressible("font/woff2"));
+        assert!(!super::is_compressible("application/octet-stream"));
+    }
+
     fn search_cache_read_scales_without_a_global_lock() {
         use std::collections::VecDeque;
         use std::time::Instant;
